@@ -61,14 +61,19 @@ export function GateScreen({ a, onEnter }) {
   // ログインが済んで members が読めたら、押した先へ進む
   useEffect(() => {
     if (!pending || a.loading || !a.user) return;
-    if (!member) return; // 未登録・停止中 → 下に表示
+    if (!member) {
+      // ログインはできたが members を使えない（未登録・停止中・ルールで読めない）。黙って止まらず理由を出す
+      // pending は残す（あとで members が読めるようになれば、そのまま先へ進む）
+      setErr(notMemberText(a)); // eslint-disable-line react-hooks/set-state-in-effect
+      return;
+    }
     // ログイン完了（外の状態の変化）を受けて次の画面へ進めるための処理なので、ここで state を変える
-    const p = pending; setPending(null); setAsk(null); setPw(""); // eslint-disable-line react-hooks/set-state-in-effect
+    const p = pending; setPending(null); setAsk(null); setPw("");
     if (p.kind === "admin") { if (isAdmin) adminEnter(); else setErr("このアカウントは管理者ではありません"); return; }
     if (member.workerName === p.name) { if (isAdmin) onEnter({ role: "worker", name: p.name }); else workerEnter(p.name); }
     else if (isAdmin) onEnter({ role: "worker", name: p.name });
     else setErr(`このアカウントは ${member.workerName} さんのものです`);
-  }, [pending, a.loading, a.user, member]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [pending, a.loading, a.user, member, a.member, a.error]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const tapName = entry => {
     setErr(""); setNote(""); setDg(null);
@@ -130,7 +135,7 @@ export function GateScreen({ a, onEnter }) {
             ))}
           </div>
           <button onClick={tapAdmin} style={{ ...subBtn, marginTop: 14 }}>管理者</button>
-          {signedInButNotMember && <div style={{ color: C.warn, fontSize: 12, marginTop: 10 }}>{a.member?.disabled ? "このアカウントは停止中です。" : "このアカウントはまだアプリに登録されていません。"}管理者に連絡してね。</div>}
+          {signedInButNotMember && !err && <div style={{ color: C.warn, fontSize: 12, marginTop: 10 }}>{notMemberText(a)}</div>}
           {err && <div style={{ color: C.ng, fontSize: 12, marginTop: 10 }}>{err}</div>}
           {a.user && (
             <button onClick={() => signOutAll()} style={{ ...subBtn, border: "none", fontSize: 11 }}>
@@ -172,6 +177,14 @@ export function GateScreen({ a, onEnter }) {
       </div>
     </div>
   );
+}
+
+// ログインはできたのに members を使えないときの説明
+function notMemberText(a) {
+  if (a.error) return `ログインはできましたが、登録情報（members）を読めませんでした：${a.error}`;
+  if (a.member?.disabled) return "このアカウントは停止中です。管理者に連絡してね。";
+  if (a.member) return "このアカウントの権限（role）が正しくありません。管理者に連絡してね。";
+  return `このアカウントはまだアプリに登録されていません。管理者に連絡してね。（UID: ${a.user?.uid || "?"}）`;
 }
 
 function Dot({ on }) {

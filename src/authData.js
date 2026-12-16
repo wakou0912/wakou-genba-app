@@ -36,7 +36,10 @@ export function useAuthMember() {
       setSt(s => ({ ...s, loading: true, user }));
       unsubMember = onSnapshot(memberRef(user.uid),
         snap => setSt({ loading: false, ready: true, user, member: snap.exists() ? { uid: user.uid, ...snap.data() } : null, error: null }),
-        e => setSt({ loading: false, ready: true, user, member: null, error: e.message || String(e) }));
+        e => {
+          console.warn("members/" + user.uid + " を読めませんでした", e);
+          setSt({ loading: false, ready: true, user, member: null, error: e.message || String(e) });
+        });
     });
     return () => { unsubMember(); unsubAuth(); };
   }, []);

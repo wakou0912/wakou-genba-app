@@ -1407,7 +1407,7 @@ function GateLogin({onPass}) {
   );
 }
 
-function Login({onLogin, db={}, onSave, extraCoworkers=[]}) {
+function Login({onLogin, db={}, onSave, extraCoworkers=[], workersError=null}) {
   const [adminMode, setAdminMode] = useState(false);
   const [pw, setPw] = useState("");
   const [pwError, setPwError] = useState(false);
@@ -1463,6 +1463,7 @@ function Login({onLogin, db={}, onSave, extraCoworkers=[]}) {
         {!adminMode ? (
           <>
             <div style={{color:"#37474f",fontSize:10,fontWeight:700,letterSpacing:2,marginBottom:10}}>作業員ログイン</div>
+            {workersError&&<div style={{color:"#ef5350",fontSize:11,lineHeight:1.6,marginBottom:10}}>作業員の一覧を読み込めませんでした（{workersError}）。名前が足りないときは、ページを読み込み直してね。</div>}
             <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8,marginBottom:14}}>
               {WORKERS.map(w=>(
                 <button key={w} onClick={()=>workerLogin(w)}
@@ -4925,7 +4926,7 @@ function InfoShareView({ db, setDb, isAdmin, userName }) {
 // ROOT
 // ═══════════════════════════════════════════════════════
 export default function App() {
-  useWorkersSync(); // 作業員の一覧を Firestore から読む（読むだけ）
+  const workersError = useWorkersSync(); // 作業員の一覧を Firestore から読む（読むだけ）。読めなければエラー文
   const [db, setDb] = useState(()=>lsLoad());
   const [session, setSession] = useState(()=>{try{const s=sessionStorage.getItem("session");return s?JSON.parse(s):null;}catch{return null;}});
   const [synced, setSynced] = useState(false);
@@ -4976,7 +4977,7 @@ export default function App() {
   if(!gateOk) return <GateLogin onPass={()=>{sessionStorage.setItem("gateOk","1");setGateOk(true);}}/>;
 
   return !session
-    ? <Login db={db} onLogin={s=>{sessionStorage.setItem("session",JSON.stringify(s));setSession(s);}} onSave={nd=>{setDb(nd);lsSave(nd);}} extraCoworkers={db.extraCoworkers||[]}/>
+    ? <Login db={db} onLogin={s=>{sessionStorage.setItem("session",JSON.stringify(s));setSession(s);}} onSave={nd=>{setDb(nd);lsSave(nd);}} extraCoworkers={db.extraCoworkers||[]} workersError={workersError}/>
     : session.role==="admin"
       ? <AdminView db={db} setDb={setDb} onLogout={()=>{sessionStorage.removeItem("session");setSession(null);}}/>
       : <WorkerView user={session} db={db} setDb={setDb} onLogout={()=>{sessionStorage.removeItem("session");setSession(null);}}/>;

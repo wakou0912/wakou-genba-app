@@ -17,6 +17,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { collection, doc, getDoc, onSnapshot, setDoc, runTransaction } from "firebase/firestore";
 import { firestore } from "./firebase";
+import { setGateStatus } from "./gateData";
 
 // ─── ユーティリティ ───────────────────────────────
 export const pad = n => String(n).padStart(2, "0");
@@ -259,12 +260,14 @@ export function useMyAttendance(userName) {
         deletedAt: null, createdAt: now.toISOString(), updatedAt: now.toISOString(),
       };
       await saveRecord(rec);
+      setGateStatus(userName, true, rec.date); // 名前を選ぶ画面の「出勤中」表示
       return rec;
     }
     if (!open) throw new Error("勤務中の打刻がありません");
     const next = { ...open, outAt: hm(now), outGeo: geo, updatedAt: now.toISOString() };
     next.breakMin = calc(next).span > AUTO_BREAK.overMin ? AUTO_BREAK.breakMin : 0;
     await saveRecord(next);
+    setGateStatus(userName, false);
     return next;
   };
 

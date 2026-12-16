@@ -3,7 +3,7 @@ import { getFirestore } from "firebase/firestore";
 import { getAuth } from "firebase/auth";
 import { getStorage } from "firebase/storage";
 
-const firebaseConfig = {
+export const firebaseConfig = {
   apiKey: "AIzaSyBxoL_tKL9pQoawDCnhSKx3U0s4buRFSx0",
   authDomain: "wakou-genba.firebaseapp.com",
   projectId: "wakou-genba",

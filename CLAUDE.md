@@ -54,11 +54,14 @@
 - 実例: 見積・請求機能（`EstimateBilling.jsx`）も `~/Downloads/現場管理アプリ_v4.jsx` というプロトタイプから本番へ移植したもの
 - プロトタイプにない仕様（指示書機能など）を新規に足す場合は、その旨を明示してから実装する
 
-## ログイン情報
+## ログインの仕組み（2026-12 から一人ずつのログイン）
 
-- ゲートパスワード（全員）: `Wakou850`
-- 管理者パスワード: `rmhc229159`
-- Firebaseプロジェクト: `wakou-genba`（本番・開発共通）
+- パスワードをコードや CLAUDE.md に書かない（このリポジトリは公開。以前ここに書いていた共通パスワードは使わなくなった）。
+- Firebase プロジェクト: `wakou-genba`（本番・開発共通）。Authentication の「メール／パスワード」で一人ずつログインする。
+- ログインできる人は Firestore の `members/{uid}`（`email, workerName, role:"admin"|"worker", disabled`）で決まる。管理者かどうかは `role` で判定する。アカウントの作成・停止は管理者画面の「🔑 ログイン管理」タブ（authData.js / MembersAdmin.jsx）。
+- ログイン画面は AuthScreens.jsx。作業員は自分の `workerName` でだけ入れる。管理者は「管理者画面」「作業員として」「ほかの作業員の名前で入る」を選べる。作業員の端末登録（3台まで）は今まで通り。
+- Firestore / Storage のルールは `firestore.rules` / `storage.rules`。給与側は `firestore.payroll.rules`（別プロジェクト kabusikigaisya-wakou）。ルールの反映は本番データに直接効くので、必ずオーナーの OK をもらってから、今のルールを控えたうえで行う。切り替え手順は `docs/auth-cutover.md`。
+- リポジトリは GitHub Pages で公開しているため、private にしない（private にするとサイトが止まる）。
 
 ## 給与明細タブ（PayrollView.jsx）― 別Firebaseプロジェクトとの連携
 

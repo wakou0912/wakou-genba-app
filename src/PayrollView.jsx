@@ -6,7 +6,8 @@ import {
 import {
   buildInitialPayroll, autoCalcDeductions, calcTotalPayment, calcTotalDeduction, calcNetPay, defaultWorkingPeriod,
 } from "./payrollCalc/calculations";
-import { PAYROLL_OWNER_UID } from "./firebasePayroll";
+import { PAYROLL_OWNER_UID, payrollAuth } from "./firebasePayroll";
+import { onAuthStateChanged, signInWithEmailAndPassword, signInWithPopup, GoogleAuthProvider, signOut } from "firebase/auth";
 import BonusView from "./BonusView";
 
 /* ===================== スコープ済みCSS（プロトタイプのTailwindデザインをほぼそのまま移植） ===================== */
@@ -457,7 +458,7 @@ function PayrollEditorSheet({ employeeId, yearMonth, onClose, onSaved }) {
 }
 
 /* ===================== メイン ===================== */
-export default function PayrollView() {
+function PayrollMain() {
   const [employees, setEmployees] = useState([]);
   const [payrolls, setPayrolls] = useState([]);
   const [yearMonth, setYearMonth] = useState(currentYearMonth());
@@ -604,6 +605,55 @@ export default function PayrollView() {
           onSaved={() => { setSheet(null); reload(); }}
         />
       )}
+    </div>
+  );
+}
+
+/* ===================== 給与データ用ログイン ===================== */
+// 給与データは別のFirebaseプロジェクト（給与明細アプリと同じ）にあり、オーナー本人のログイン時だけ読み書きできる。
+// 現場アプリのログインとは別なので、給与明細タブを開いたときに給与アプリと同じアカウントでログインしてもらう。
+export default function PayrollView() {
+  const [user, setUser] = useState(undefined); // undefined=確認中, null=未ログイン
+  const [email, setEmail] = useState("");
+  const [pw, setPw] = useState("");
+  const [err, setErr] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => onAuthStateChanged(payrollAuth, u => setUser(u || null)), []);
+
+  const run = async (fn) => {
+    setErr(""); setBusy(true);
+    try { await fn(); }
+    catch (e) { setErr(e && e.code ? `ログインできませんでした（${e.code}）` : "ログインできませんでした"); }
+    finally { setBusy(false); }
+  };
+
+  if (user === undefined) return <div className="pr-root" style={{ padding: 24 }}><style>{PR_CSS}</style>確認中…</div>;
+
+  if (user && user.uid === PAYROLL_OWNER_UID) {
+    return (
+      <div>
+        <div style={{ textAlign: "right", padding: "4px 8px", fontSize: 11 }}>
+          <button className="pr-btn" onClick={() => signOut(payrollAuth)}>給与データからログアウト</button>
+        </div>
+        <PayrollMain/>
+      </div>
+    );
+  }
+
+  return (
+    <div className="pr-root" style={{ padding: 24 }}>
+      <style>{PR_CSS}</style>
+      <div className="pr-card" style={{ padding: 20, maxWidth: 420 }}>
+        <div style={{ fontWeight: 700, marginBottom: 8 }}>給与データのログイン</div>
+        <div style={{ fontSize: 12, marginBottom: 12 }}>給与明細アプリと同じアカウントでログインしてください。</div>
+        {user && <div style={{ fontSize: 12, color: "#c62828", marginBottom: 8 }}>このアカウントでは給与データを見られません。別のアカウントでログインしてください。</div>}
+        <input type="email" placeholder="メールアドレス" value={email} onChange={e => setEmail(e.target.value)} style={{ width: "100%", padding: 8, marginBottom: 8, boxSizing: "border-box" }}/>
+        <input type="password" placeholder="パスワード" value={pw} onChange={e => setPw(e.target.value)} style={{ width: "100%", padding: 8, marginBottom: 8, boxSizing: "border-box" }}/>
+        <button className="pr-btn pr-btn-primary" disabled={busy || !email || !pw} onClick={() => run(() => signInWithEmailAndPassword(payrollAuth, email.trim(), pw))} style={{ width: "100%", marginBottom: 8 }}>メールでログイン</button>
+        <button className="pr-btn" disabled={busy} onClick={() => run(() => signInWithPopup(payrollAuth, new GoogleAuthProvider()))} style={{ width: "100%" }}>Googleでログイン</button>
+        {err && <div style={{ fontSize: 12, color: "#c62828", marginTop: 8 }}>{err}</div>}
+      </div>
     </div>
   );
 }

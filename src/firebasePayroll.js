@@ -1,5 +1,6 @@
 import { initializeApp, getApps, getApp } from "firebase/app";
 import { getFirestore } from "firebase/firestore";
+import { getAuth } from "firebase/auth";
 
 // 給与明細アプリ（wako-payroll）と同じFirebaseプロジェクト。
 // 現場日報とは別プロジェクトなので、セカンダリのFirebaseアプリとして初期化する。
@@ -17,9 +18,11 @@ const payrollApp = getApps().some(a => a.name === "payroll")
   : initializeApp(payrollFirebaseConfig, "payroll");
 
 export const payrollFirestore = getFirestore(payrollApp);
+// 給与データはオーナー本人のログイン（給与アプリと同じアカウント）でだけ読み書きできる
+export const payrollAuth = getAuth(payrollApp);
 
 // wako-payrollのデータは users/{ownerUid}/employees, users/{ownerUid}/payrolls に
 // 保存されている（wakou0912@gmail.com のFirebase Auth UID、シングルテナント運用）。
-// 現場日報アプリからはFirebase Authを使わず、Firestoreルールで
-// このUID配下だけを公開する形で直接読み書きする。
+// 給与明細タブを開くときに、このUIDのアカウント（給与アプリと同じメール＋パスワード）で
+// payrollAuth にログインしてもらう。Firestoreルールは「本人ログイン時だけ読み書き可」（firestore.payroll.rules）。
 export const PAYROLL_OWNER_UID = "PHnAJhmqP0eyzRWmPj8FdznAc8x2";

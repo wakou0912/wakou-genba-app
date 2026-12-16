@@ -1,0 +1,28 @@
+rules_version = '2';
+// ワコウ現場アプリ（wakou-genba）の Storage（写真・PDF置き場）ルール
+// Storage から Firestore の members を参照するため、Firebase コンソールで
+// 「Storage が Firestore を読む権限」を許可する必要がある（初回の反映時にコンソールが聞いてくる）
+service firebase.storage {
+  match /b/{bucket}/o {
+    function memberDoc() { return firestore.get(/databases/(default)/documents/members/$(request.auth.uid)); }
+    function isMember() {
+      return request.auth != null
+        && firestore.exists(/databases/(default)/documents/members/$(request.auth.uid))
+        && memberDoc().data.get('disabled', false) != true
+        && memberDoc().data.role in ['admin', 'worker'];
+    }
+    function isAdmin() { return isMember() && memberDoc().data.role == 'admin'; }
+
+    // 情報共有の写真・ファイル（メンバー全員）
+    match /info/{allPaths=**} {
+      allow read, write: if isMember();
+    }
+    // 見積・請求の添付（管理者だけ）
+    match /estimateBilling/{allPaths=**} {
+      allow read, write: if isAdmin();
+    }
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

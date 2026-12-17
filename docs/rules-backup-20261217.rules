@@ -1,0 +1,13 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /db/main { allow read, write: if true; }
+    match /keihi/{document=**} { allow read, write: if true; }
+    match /keihi_memos/{document=**} { allow read, write: if true; }
+    match /estimateBilling/{document=**} { allow read, write: if true; }
+    match /attendance/{document=**} { allow read, write: if true; }
+    match /attendance_devices/{document=**} { allow read, write: if true; }
+    match /members/{uid} { allow read: if request.auth != null && request.auth.uid == uid; }
+    match /gate/{uid} { allow read: if true; }
+  }
+}

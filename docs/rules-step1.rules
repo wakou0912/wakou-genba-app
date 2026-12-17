@@ -1,0 +1,59 @@
+rules_version = '2';
+// 途中用ルール（段階1の途中：一人ずつログインのコードを出して、ログインを作っている間に使う）
+// ・最初の8つの match は 2026-12-17 時点の本番ルール（docs/rules-backup-20261217.rules）をそのまま。1行も変えていない
+// ・下に「管理者だけが members を全部読み書きできる」「gate は管理者だけが書ける」
+//   「gateStatus は誰でも読めて、本人か管理者だけが書ける」を足しただけ
+//   Firestore のルールは「どれか1つでも許せば許す」なので、足した分で今の許可が狭くなることはない
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /db/main { allow read, write: if true; }
+    match /keihi/{document=**} { allow read, write: if true; }
+    match /keihi_memos/{document=**} { allow read, write: if true; }
+    match /estimateBilling/{document=**} { allow read, write: if true; }
+    match /attendance/{document=**} { allow read, write: if true; }
+    match /attendance_devices/{document=**} { allow read, write: if true; }
+    match /members/{uid} { allow read: if request.auth != null && request.auth.uid == uid; }
+    match /gate/{uid} { allow read: if true; }
+
+    // ─── ここから足した分 ───
+    // 管理者 = ログインしていて、members/{自分のuid} があり、role が "admin"、disabled が false
+    // （disabled の項目が無い人は管理者として扱わない）
+    function isAdmin() {
+      return request.auth != null
+        && exists(/databases/$(database)/documents/members/$(request.auth.uid))
+        && get(/databases/$(database)/documents/members/$(request.auth.uid)).data.role == 'admin'
+        && get(/databases/$(database)/documents/members/$(request.auth.uid)).data.get('disabled', true) == false;
+    }
+    // メンバー = ログインしていて、members/{自分のuid} があり、role が "admin" か "worker"、disabled が false
+    function isMember() {
+      return request.auth != null
+        && exists(/databases/$(database)/documents/members/$(request.auth.uid))
+        && get(/databases/$(database)/documents/members/$(request.auth.uid)).data.role in ['admin', 'worker']
+        && get(/databases/$(database)/documents/members/$(request.auth.uid)).data.get('disabled', true) == false;
+    }
+    // 自分の作業員名（members/{自分のuid} の workerName）
+    function myName() {
+      return get(/databases/$(database)/documents/members/$(request.auth.uid)).data.workerName;
+    }
+
+    // 管理者は members を全部読める・書ける（ログイン管理タブの一覧・作成・役割変更・停止）
+    match /members/{uid} {
+      allow read, write: if isAdmin();
+    }
+
+    // gate（名前を選ぶ画面の一覧）は管理者だけが書ける。中身は名前・ログインID・隠すかどうか・並び順だけ
+    match /gate/{uid} {
+      allow write: if isAdmin()
+        && request.resource.data.keys().hasOnly(['name', 'loginEmail', 'hidden', 'order']);
+    }
+
+    // gateStatus（今日出勤中かどうか）は誰でも読める。書けるのは本人（自分の作業員名の分だけ）か管理者
+    // 中身は日付・出勤中かどうか・更新時刻だけ。出勤中かどうかは true/false 以外を入れさせない
+    match /gateStatus/{name} {
+      allow read: if true;
+      allow write: if (isAdmin() || (isMember() && name == myName()))
+        && request.resource.data.keys().hasOnly(['date', 'working', 'updatedAt'])
+        && request.resource.data.working is bool;
+    }
+  }
+}

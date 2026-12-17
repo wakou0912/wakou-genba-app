@@ -49,6 +49,12 @@ service cloud.firestore {
       allow write: if isAdmin();
     }
 
+    // アプリ更新ゲート（requiredVersion）。古いアプリを止めるため、ログイン前の画面でも読めるよう誰でも読める。書くのは管理者だけ
+    match /attendance/_app {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
     // 出退勤の記録：読むのはメンバー全員、書くのは管理者か本人の記録だけ（削除はゴミ箱方式なので更新で行う）
     match /attendance/{ym}/records/{id} {
       allow read: if isMember();

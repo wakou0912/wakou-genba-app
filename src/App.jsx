@@ -4607,7 +4607,7 @@ function loadSession(member) {
 }
 
 function MainApp({session, onLogout}) {
-  useWorkersSync(); // 作業員の一覧を Firestore から読む（読むだけ）
+  const workersError = useWorkersSync(); // 作業員の一覧を Firestore から読む（読むだけ）。読めなければエラー文
   const [db, setDb] = useState(()=>lsLoad());
   const [synced, setSynced] = useState(false);
   const dbRef = useRef(db);
@@ -4649,9 +4649,15 @@ function MainApp({session, onLogout}) {
 
   if(!synced) return <LoadingScreen/>;
 
-  return session.role==="admin"
+  const view = session.role==="admin"
     ? <AdminView db={db} setDb={setDb} onLogout={onLogout}/>
     : <WorkerView user={session} db={db} setDb={setDb} onLogout={onLogout}/>;
+  if(!workersError) return view;
+  // 作業員の一覧（attendance/_workers）を読めないとき：前はログイン画面に出していた注意を、画面の一番上に細い帯で出す
+  return (<>
+    <div style={{background:"rgba(239,83,80,.12)",borderBottom:"1px solid #ef5350",color:"#ef5350",fontSize:11,lineHeight:1.6,padding:"6px 12px",fontFamily:"'Noto Sans JP',sans-serif"}}>作業員の一覧を読み込めませんでした（{workersError}）。名前が足りないときは、ページを読み込み直してね。</div>
+    {view}
+  </>);
 }
 
 const btnBase={padding:"8px 14px",borderRadius:7,border:"none",fontSize:12,fontWeight:600,cursor:"pointer",fontFamily:"inherit"};

@@ -14,6 +14,12 @@
 //   変えた日報だけ書く（putRows / deleteRows / patchRows）。db/main は変えた項目だけ updateDoc（saveSettings）。
 //   「無ければ作る」「全部を上書きする」書き込みはしない（CLAUDE.md のデータ消失事故の教訓）。
 //
+// ■ 同じ現場に反映（作業員）
+//   reportCrew/{yyyy-mm}/marks/{日付__現場__名前} … 「この人はこの日・この現場に日報がある」という目印 { rowId, worker, date, genba, ym }
+//   日報を保存・削除するときに、同じまとめ書き込みでアプリが作り直す（移しかえのときはスクリプトが作る）
+//   作業員は、自分の目印がある日・現場のほかの人の日報だけ読めて、点検の数などだけ書ける（ルールで止める）。
+//   目印の名前の決め方はルール（firestore.rules の siteKey）・scripts/migrate-reports/plan.mjs と同じ（変えるときは3つとも直す）
+//
 // ■ 日報ロック
 //   請求ステータスが「請求書」になった日報は、作業員は編集・削除できない（画面でもルールでも止める）。
 //   ステータスを戻せるのは管理者だけ。
@@ -76,6 +82,40 @@ function clean(v) {
   return v;
 }
 const rowRef = (ym, id) => doc(firestore, "reports", ym, "rows", String(id));
+
+// ─── 同じ現場の目印 ───────────────────────────────
+// 日付・現場から「現場の鍵」を作る（"/" はドキュメント名に使えないので置きかえる）
+export const siteKey = (date, genba) => `${String(date).replace(/\//g, "-")}__${String(genba).replace(/\//g, "／")}`;
+export const markId = (date, genba, worker) => `${siteKey(date, genba)}__${worker}`;
+const hasSite = r => !!(r && r.date && r.genba && r.worker && ymOf(r.date) !== NODATE);
+const sameSite = (a, b) => a.worker === b.worker && a.date === b.date && a.genba === b.genba;
+// 日報 r（新しい形）を書くときの目印。old（前の形）と現場・名前が変わったら、前の目印は
+// 同じ現場のほかの自分の日報に付けかえる（なければ消す）
+function markOps(r, old, byId) {
+  const ops = [];
+  if (hasSite(r)) ops.push({ op: "set", path: ["reportCrew", ymOf(r.date), "marks", markId(r.date, r.genba, r.worker)], data: { rowId: r.id, worker: r.worker, date: r.date, genba: r.genba, ym: ymOf(r.date) } });
+  if (hasSite(old) && (!r || !sameSite(r, old))) {
+    const other = [...(byId?.values() || [])].find(x => x.id !== old.id && sameSite(x, old));
+    const path = ["reportCrew", ymOf(old.date), "marks", markId(old.date, old.genba, old.worker)];
+    ops.push(other
+      ? { op: "set", path, data: { rowId: other.id, worker: other.worker, date: other.date, genba: other.genba, ym: ymOf(other.date) } }
+      : { op: "delete", path });
+  }
+  return ops;
+}
+// 作業員：自分の日報がある日・現場の日報を全部読む（ほかの人の分も。ルールで許されている分だけ）
+export async function fetchSiteRows(date, genba) {
+  const ym = ymOf(date);
+  if (ym === NODATE || !genba) return [];
+  const snap = await getDocs(query(collection(firestore, "reports", ym, "rows"), where("date", "==", date), where("genba", "==", genba)));
+  return snap.docs.map(d => ({ ...d.data(), id: d.id, ym }));
+}
+// 同じ現場に反映で、ほかの人の日報に書いてよい項目か（ルールの SYNC_PROTECTED と同じ考え。ここに無い項目は送らない）
+export const SYNC_PROTECTED = ["id", "ym", "worker", "date", "youbi", "startTime", "endTime", "genba", "eigyo", "eigyoList", "sections",
+  "yotei", "edi", "memo", "reportStatus", "photoBookStatus", "expressGo", "expressReturn", "expressMid", "hoteifukuri", "futan", "futan2",
+  "ake", "billingStatus", "assignedBy", "assignedAt", "addedBy", "addedAt", "order", "coworkers", "sonotaCharges", "extraCharges",
+  "workerInRow", "idBefore", "_importSoka"];
+export const syncPatchOnly = patch => Object.fromEntries(Object.entries(patch).filter(([k]) => !SYNC_PROTECTED.includes(k)));
 const mainRef = () => doc(firestore, "db", "main");
 
 // 書き込みの失敗を画面に出すための通知（MainApp が赤い帯で出す）
@@ -94,7 +134,7 @@ async function commitOps(ops, what) {
     for (let i = 0; i < ops.length; i += 450) {
       const b = writeBatch(firestore);
       for (const o of ops.slice(i, i + 450)) {
-        const ref = rowRef(o.ym, o.id);
+        const ref = o.path ? doc(firestore, ...o.path) : rowRef(o.ym, o.id);
         if (o.op === "set") b.set(ref, o.data);
         else if (o.op === "update") b.update(ref, o.data);
         else b.delete(ref);
@@ -194,6 +234,7 @@ export function putRows(rows, byId, what = "日報の保存") {
     r.ym = ym;
     ops.push({ op: "set", ym, id: r.id, data: clean(r) });
     if (oldYm && oldYm !== ym) ops.push({ op: "delete", ym: oldYm, id: r.id });
+    ops.push(...markOps(r, old, byId));
   }
   return ops.length ? commitOps(ops, what) : Promise.resolve(true);
 }
@@ -206,7 +247,7 @@ export function deleteRows(ids, byId, what = "日報の削除") {
   const ops = [];
   for (const id of ids) {
     const r = byId?.get(id);
-    if (r) ops.push({ op: "delete", ym: r.ym || ymOf(r.date), id });
+    if (r) { ops.push({ op: "delete", ym: r.ym || ymOf(r.date), id }); ops.push(...markOps(null, r, byId)); }
   }
   return ops.length ? commitOps(ops, what) : Promise.resolve(true);
 }
@@ -274,6 +315,7 @@ export function planRestore(backupRows, current) {
     const data = clean({ ...r, ym });
     if (!c || c.ym !== ym || JSON.stringify(sortKeys(c)) !== JSON.stringify(sortKeys(data))) writes.push({ op: "set", ym, id, data });
     if (c && c.ym !== ym) deletes.push({ op: "delete", ym: c.ym, id });
+    if (hasSite(r)) writes.push({ op: "set", path: ["reportCrew", ym, "marks", markId(r.date, r.genba, r.worker)], data: { rowId: id, worker: r.worker, date: r.date, genba: r.genba, ym } });
   }
   for (const c of current) if (!want.has(c.id)) deletes.push({ op: "delete", ym: c.ym, id: c.id });
   return { writes, deletes };

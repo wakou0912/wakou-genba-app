@@ -11,10 +11,11 @@
 // コマンド（読むだけのものは何度動かしてもよい）:
 //   node migrate.mjs backup                    … 読むだけ。db/main と reports/ を丸ごと backups/ に JSON で保存して、サイズと件数を出す
 //   node migrate.mjs plan [--file x.json]      … 読むだけ。移す予定（月ごとの件数・問題）を出す。--file ならバックアップファイルから（鍵なしで動く）
-//   node migrate.mjs apply --yes               … reports/ に書く。db/main は変えない。同じ id がもうあれば止まる（上書きしない）
+//   node migrate.mjs apply --yes               … reports/ に書き、同じ現場の目印（reportCrew/）も作る。db/main は変えない。同じ id がもうあれば止まる（上書きしない）
 //   node migrate.mjs verify [--file x.json]    … 読むだけ。db/main（か --file）と reports/ が1件ずつ同じか確かめる
 //   node migrate.mjs gate [番号] [--yes]        … 番号なし：attendance/_app の requiredVersion を見るだけ。番号と --yes：その番号にする
 //                                                （古いアプリを止める。新しいアプリは APP_VERSION=2）
+//   node migrate.mjs crew [--yes]              … 同じ現場の目印（reportCrew/）を reports/ から作り直す。--yes なしは数を比べるだけ
 //   node migrate.mjs cleanup --yes             … verify が全部一致したときだけ、db/main から rows を消す（先に backups/ に保存する）
 //   node migrate.mjs restore-main <file> --yes … 戻すとき用。バックアップファイルの rows を db/main に書き戻す（reports/ は消さない）
 //
@@ -22,7 +23,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { planMigration, sortKeys } from "./plan.mjs";
+import { planMigration, planMarks, sortKeys } from "./plan.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
@@ -83,6 +84,8 @@ async function compare(data) {
   const wantIds = new Set(p.docs.map(d => d.id));
   const extra = got.filter(d => !wantIds.has(d.id));
   if (extra.length) { ng++; console.log(`NG reports にだけある日報 ${extra.length} 件（例: ${extra.slice(0, 5).map(d => `${d.ym}/${d.id}`).join(", ")}）`); }
+  const markNg = await compareMarks(got.map(d => ({ ...d.data, id: d.id })));
+  if (markNg) ng++;
   console.log(ng ? `⚠ 不一致があります（${ng}）` : `全部一致しました（${p.total} 件）`);
   return { ok: ng === 0 && p.problems.length === 0, plan: p };
 }
@@ -115,6 +118,8 @@ if (cmd === "backup") {
     n += Math.min(400, p.docs.length - i);
     console.log(`  ${n} / ${p.docs.length}`);
   }
+  console.log(`同じ現場の目印 ${p.marks.length} 件を書きます`);
+  await writeMarks(p.marks);
   console.log("完了。次は node migrate.mjs verify");
 } else if (cmd === "verify") {
   const data = fileArg ? readFile(fileArg) : (await readMain()).data;
@@ -130,6 +135,18 @@ if (cmd === "backup") {
   if (!yes) { console.log(`${n} にするときは --yes を付けてね`); process.exit(1); }
   await ref.set({ requiredVersion: n }, { merge: true });
   console.log(`requiredVersion を ${n} にしました（APP_VERSION が ${n} より小さいアプリは「更新してください」で止まる）`);
+} else if (cmd === "crew") {
+  const rows = (await readReports()).map(d => ({ ...d.data, id: d.id }));
+  const ng = await compareMarks(rows);
+  if (!ng) process.exit(0);
+  if (!yes) { console.log("作り直すときは --yes を付けてね"); process.exit(1); }
+  const want = planMarks(rows);
+  const wantPaths = new Set(want.map(x => x.path));
+  const have = await fdb.collectionGroup("marks").get();
+  const stale = have.docs.filter(d => d.ref.parent.parent?.parent?.id === "reportCrew" && !wantPaths.has(d.ref.path));
+  await writeMarks(want);
+  for (let i = 0; i < stale.length; i += 400) { const b = fdb.batch(); stale.slice(i, i + 400).forEach(d => b.delete(d.ref)); await b.commit(); }
+  console.log(`目印を ${want.length} 件書き、いらない目印 ${stale.length} 件を消しました`);
 } else if (cmd === "cleanup") {
   const { snap, data } = await readMain();
   if (!data.rows) { console.log("db/main に rows はもうありません。何もしません"); process.exit(0); }
@@ -159,6 +176,26 @@ if (cmd === "backup") {
   console.log("node migrate.mjs backup | plan [--file x.json] | apply --yes | verify [--file x.json] | gate [番号] [--yes] | cleanup --yes | restore-main <file> --yes");
 }
 
+async function writeMarks(marks) {
+  for (let i = 0; i < marks.length; i += 400) {
+    const b = fdb.batch();
+    marks.slice(i, i + 400).forEach(x => b.set(fdb.doc(x.path), x.data));
+    await b.commit();
+  }
+}
+// 目印が、reports/ の日報から作ったものと同じか（足りない・違う・いらないの数）
+async function compareMarks(rows) {
+  const want = planMarks(rows);
+  const have = await fdb.collectionGroup("marks").get();
+  const haveMap = new Map(have.docs.filter(d => d.ref.parent.parent?.parent?.id === "reportCrew").map(d => [d.ref.path, d.data()]));
+  const rowById = new Map(rows.map(r => [r.id, r]));
+  const missing = want.filter(x => !haveMap.has(x.path));
+  // 目印が指す日報が、同じ人・同じ日・同じ現場でなければ「違う」
+  const bad = [...haveMap.entries()].filter(([, d]) => { const r = rowById.get(d.rowId); return !r || r.worker !== d.worker || r.date !== d.date || r.genba !== d.genba; });
+  const ok = !missing.length && !bad.length;
+  console.log(`${ok ? "OK" : "NG"} 同じ現場の目印: あるべき ${want.length} 件 / ある ${haveMap.size} 件` + (missing.length ? ` 足りない ${missing.length}` : "") + (bad.length ? ` 違う ${bad.length}` : ""));
+  return ok ? 0 : 1;
+}
 function readFile(f) {
   const j = JSON.parse(fs.readFileSync(f, "utf8"));
   return j.rows ? j : (j.db || j.main || j);
@@ -172,6 +209,7 @@ function printPlan(p, data) {
   p.docs.forEach(d => { byWorker[d.data.worker] = (byWorker[d.data.worker] || 0) + 1; });
   console.log("  作業員ごと: " + Object.entries(byWorker).map(([w, n]) => `${w} ${n}`).join(" / "));
   console.log(`  請求書（ロックされる日報）: ${p.docs.filter(d => d.data.billingStatus === "請求書").length} 件`);
+  console.log(`  同じ現場の目印: ${p.marks.length} 件`);
   if (p.notices.length) { console.log("ℹ 直して移すもの:"); p.notices.forEach(x => console.log("  " + x)); }
   if (p.problems.length) { console.log("⚠ 先に直すもの:"); p.problems.forEach(x => console.log("  " + x)); }
   else console.log("問題なし");

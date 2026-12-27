@@ -4,6 +4,7 @@ rules_version = '2';
 // ・例外は gate / gateStatus（名前と出勤中かどうかだけ）。ログイン前の名前の一覧に使うので誰でも読める（今までと同じ）
 // ・管理者（role == "admin"）は全部。作業員は自分の分だけ
 //     日報 reports/{月}/rows/{id} … 自分の日報だけ読み書き。請求書になった日報は編集・削除できない（日報ロック）。請求ステータスは変えられない
+//       同じ現場に反映：自分の日報がある日・同じ現場のほかの人の日報だけ読めて、点検の数など（下の SYNC_PROTECTED 以外）だけ書ける
 //     出退勤 … 読むのはメンバー全員（今までと同じ）。書けるのは自分の記録で、日付が日本時間の「今日から7日前〜今日」のものだけ
 //     経費・端末 … 自分の名前の分だけ
 // ・db/main は設定だけ（日報 rows は置かない）。作業員が変えられるのは情報共有・応援者・OSD調査票の項目だけ
@@ -34,6 +35,22 @@ service cloud.firestore {
     function inWorkerWindowParsed(t) {
       return t + duration.value(8 * 24 * 60 - 9 * 60, 'm') > request.time
         && t <= request.time + duration.value(9, 'h');
+    }
+
+    // 同じ現場の目印の名前（src/reportsData.js の siteKey / markId と同じ決め方。"/" はドキュメント名に使えないので置きかえる）
+    function siteKey(date, genba) { return date.replace('/', '-') + '__' + genba.replace('/', '／'); }
+    function markPath(ym, date, genba, name) {
+      return /databases/$(database)/documents/reportCrew/$(ym)/marks/$(siteKey(date, genba) + '__' + name);
+    }
+    // 自分の日報が、この月・この日・この現場にあるか（目印があって、目印が指す日報が本当に自分の同じ日・同じ現場の日報か）
+    function iAmAt(ym, d) {
+      return d.date is string && d.genba is string && d.date != '' && d.genba != ''
+        && exists(markPath(ym, d.date, d.genba, myName()))
+        && mineAt(ym, get(markPath(ym, d.date, d.genba, myName())).data.rowId, d);
+    }
+    function mineAt(ym, rowId, d) {
+      let r = get(/databases/$(database)/documents/reports/$(ym)/rows/$(rowId)).data;
+      return r.worker == myName() && r.date == d.date && r.genba == d.genba;
     }
 
     // ログインできる人の一覧（自分の分は読める。登録・変更は管理者だけ）
@@ -75,7 +92,16 @@ service cloud.firestore {
           && request.resource.data.worker is string
           && (ym == '_nodate' || ym.matches('^[0-9]{4}-[0-9]{2}$'));
       }
-      allow read: if isAdmin() || (isMember() && resource.data.worker == myName());
+      // 同じ現場に反映で、ほかの人の日報では変えてはいけない項目（点検の数・科目などだけ書ける）
+      function syncOnly() {
+        return !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+          'id', 'ym', 'worker', 'date', 'youbi', 'startTime', 'endTime', 'genba', 'eigyo', 'eigyoList', 'sections',
+          'yotei', 'edi', 'memo', 'reportStatus', 'photoBookStatus', 'expressGo', 'expressReturn', 'expressMid',
+          'hoteifukuri', 'futan', 'futan2', 'ake', 'billingStatus', 'assignedBy', 'assignedAt', 'addedBy', 'addedAt',
+          'order', 'coworkers', 'sonotaCharges', 'extraCharges', 'workerInRow', 'idBefore', '_importSoka']);
+      }
+      allow read: if isAdmin()
+        || (isMember() && (resource.data.worker == myName() || iAmAt(ym, resource.data)));
       allow create: if validShape()
         && (isAdmin()
             || (isMember() && request.resource.data.worker == myName() && !locked(request.resource.data)));
@@ -85,10 +111,32 @@ service cloud.firestore {
                 && resource.data.worker == myName()
                 && request.resource.data.worker == myName()
                 && !locked(resource.data)
-                && request.resource.data.get('billingStatus', '') == resource.data.get('billingStatus', '')));
+                && request.resource.data.get('billingStatus', '') == resource.data.get('billingStatus', ''))
+            || (isMember()
+                && resource.data.worker != myName()
+                && !locked(resource.data)
+                && iAmAt(ym, resource.data)
+                && syncOnly()));
       allow delete: if isAdmin()
         || (isMember() && resource.data.worker == myName() && !locked(resource.data));
     }
+    // 同じ現場の目印 { rowId, worker, date, genba, ym }。日報を保存・削除するときにアプリが一緒に書く
+    //   作業員は自分の名前の目印だけ。作る・直すときは、目印が指す日報（同じまとめ書き込みの後の状態）が本当に自分の同じ日・同じ現場の日報か確かめる
+    match /reportCrew/{ym}/marks/{markId} {
+      function validMark(d) {
+        return d.ym == ym && d.worker is string && d.rowId is string && d.date is string && d.genba is string
+          && markId == siteKey(d.date, d.genba) + '__' + d.worker;
+      }
+      function rowBacks(d) {
+        let r = getAfter(/databases/$(database)/documents/reports/$(ym)/rows/$(d.rowId)).data;
+        return r.worker == d.worker && r.date == d.date && r.genba == d.genba;
+      }
+      allow read: if isAdmin() || (isMember() && resource.data.worker == myName());
+      allow create, update: if validMark(request.resource.data)
+        && (isAdmin() || (isMember() && request.resource.data.worker == myName() && rowBacks(request.resource.data)));
+      allow delete: if isAdmin() || (isMember() && resource.data.worker == myName());
+    }
+
     // 全部の月をまとめて読む（管理者のバックアップ・全部の月を読む）。"rows" という名前のコレクションは日報だけで使う
     match /{path=**}/rows/{id} {
       allow read: if isAdmin();

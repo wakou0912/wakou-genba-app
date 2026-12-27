@@ -38,7 +38,23 @@ export function planMigration(data) {
   const byMonth = {};
   docs.forEach(d => { byMonth[d.ym] = (byMonth[d.ym] || 0) + 1; });
   const months = Object.keys(byMonth).sort().map(ym => ({ ym, count: byMonth[ym] }));
-  return { total: docs.length, months, docs, problems, notices };
+  return { total: docs.length, months, docs, problems, notices, marks: planMarks(docs.map(d => d.data)) };
+}
+
+// 同じ現場の目印 reportCrew/{ym}/marks/{日付__現場__名前} = { rowId, worker, date, genba, ym }
+//   src/reportsData.js の siteKey / markId、firestore.rules の siteKey と同じ決め方（変えるときは3つとも直す）
+export const siteKey = (date, genba) => `${String(date).replace(/\//g, "-")}__${String(genba).replace(/\//g, "／")}`;
+export const markId = (date, genba, worker) => `${siteKey(date, genba)}__${worker}`;
+export function planMarks(rows) {
+  const out = new Map();
+  for (const r of rows) {
+    if (!r.date || !r.genba || !r.worker) continue;
+    const ym = ymOf(r.date);
+    if (!ym) continue;
+    const path = `reportCrew/${ym}/marks/${markId(r.date, r.genba, r.worker)}`;
+    if (!out.has(path)) out.set(path, { path, data: { rowId: r.id, worker: r.worker, date: r.date, genba: r.genba, ym } });
+  }
+  return [...out.values()];
 }
 
 // src/reportsData.js の ymOf と同じ決め方（読めない日付は ""。呼ぶ側で "_nodate" にする）

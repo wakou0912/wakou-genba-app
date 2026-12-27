@@ -5,8 +5,10 @@
 //       ・loginEmail  … アプリが作ったログイン用ID（作業員）。本物のメールで作った人（管理者など）は null
 //                        → null の人は、名前を押したあとメールアドレスも入れてもらう
 //   gateStatus/{name}  … { date: "YYYY-MM-DD", working: true|false, updatedAt }  打刻のたびに本人（か管理者）が書く
+//       ・working … 退勤していない記録があるあいだ true。夜勤で日付をまたいでも、退勤するまで true のまま
+//       ・date    … 出勤中ならその出勤記録の日付、退勤後は退勤した日（どちらも日本時間）。表示の判定には使わない
 //
-// ここには「名前」と「今日出勤中かどうか」以外は入れない（ルールで誰でも読めるため。住所・電話・給与などは絶対に入れない）
+// ここには「名前」と「出勤中かどうか」以外は入れない（ルールで誰でも読めるため。住所・電話・給与などは絶対に入れない）
 import { useEffect, useState } from "react";
 import { collection, doc, onSnapshot, setDoc } from "firebase/firestore";
 import { firestore } from "./firebase";
@@ -26,17 +28,19 @@ export function useGate() {
   useEffect(() => onSnapshot(collection(firestore, "gateStatus"),
     snap => { const m = {}; snap.forEach(d => { m[d.id] = d.data(); }); setStatuses(m); },
     () => {}), []);
-  const today = todayStr();
+  // 出勤中かどうかは working だけで決める（日付は見ない）。
+  // 前は「date が今日」も条件にしていたので、夜勤で0時を過ぎると退勤前でも「出勤外」になっていた
   const list = (entries || [])
     .filter(e => !e.hidden && e.name)
     .sort((a, b) => (a.order || "").localeCompare(b.order || ""))
-    .map(e => ({ ...e, working: !!(statuses[e.name] && statuses[e.name].date === today && statuses[e.name].working) }));
+    .map(e => ({ ...e, working: !!(statuses[e.name] && statuses[e.name].working === true) }));
   return { loading: entries === null, list, error };
 }
 
+// 今日の日付（日本時間）。端末のタイムゾーンが日本以外でもずれないよう UTC+9 で計算する
 function todayStr() {
-  const d = new Date();
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  const j = new Date(Date.now() + 9 * 3600000);
+  return `${j.getUTCFullYear()}-${String(j.getUTCMonth() + 1).padStart(2, "0")}-${String(j.getUTCDate()).padStart(2, "0")}`;
 }
 
 // 打刻したときに呼ぶ（失敗しても打刻そのものは止めない）

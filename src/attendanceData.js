@@ -15,13 +15,15 @@
 //   Firestore への書き込みは、打刻・修正・端末登録などユーザーの明示操作のときだけ。
 //   「無ければ作る」系の自動書き込みはしない（CLAUDE.md のデータ消失事故の教訓）。
 import { useEffect, useMemo, useState } from "react";
-import { collection, doc, getDoc, onSnapshot, setDoc, runTransaction } from "firebase/firestore";
+import { collection, doc, getDoc, getDocs, onSnapshot, query, where, setDoc, runTransaction } from "firebase/firestore";
 import { firestore } from "./firebase";
 import { setGateStatus } from "./gateData";
 
 // ─── ユーティリティ ───────────────────────────────
 export const pad = n => String(n).padStart(2, "0");
-export const isoDate = (d = new Date()) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+// 日付・時刻は端末のタイムゾーンに関係なく日本時間で出す（+9時間して UTC の値として読む）
+const jst = d => new Date(d.getTime() + 9 * 3600000);
+export const isoDate = (d = new Date()) => { const j = jst(d); return `${j.getUTCFullYear()}-${pad(j.getUTCMonth() + 1)}-${pad(j.getUTCDate())}`; };
 // 日報の日付（"2026/11/23" など）→ "2026-11-23"
 export const normDate = s => {
   if (!s) return "";
@@ -29,7 +31,7 @@ export const normDate = s => {
   if (p.length !== 3 || p.some(x => isNaN(+x))) return "";
   return `${p[0]}-${pad(+p[1])}-${pad(+p[2])}`;
 };
-export const hm = (d = new Date()) => `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+export const hm = (d = new Date()) => { const j = jst(d); return `${pad(j.getUTCHours())}:${pad(j.getUTCMinutes())}`; };
 export const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 export const WD = ["日", "月", "火", "水", "木", "金", "土"];
 const prevYm = ym => { const [y, m] = ym.split("-").map(Number); const d = new Date(y, m - 2, 1); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}`; };
@@ -64,6 +66,21 @@ export const isInTrash = r => r.deletedAt && Date.now() - new Date(r.deletedAt).
 // ─── Firestore ───────────────────────────────────
 const recDoc = (date, id) => doc(firestore, "attendance", date.slice(0, 7), "records", id);
 export const saveRecord = rec => setDoc(recDoc(rec.date, rec.id), rec);
+
+// 名前を選ぶ画面の「出勤中」を、その人の打刻記録に合わせ直す（今月・先月に退勤していない記録があれば出勤中）
+// 日付を見ずに working だけで表示するようにしたので、管理者が修正・削除したときも合わせておかないと「出勤中」が残り続ける
+// 失敗しても記録の保存そのものは止めない
+export async function syncGateStatus(worker) {
+  try {
+    const cur = isoDate().slice(0, 7);
+    const snaps = await Promise.all([cur, prevYm(cur)].map(ym =>
+      getDocs(query(collection(firestore, "attendance", ym, "records"), where("worker", "==", worker)))));
+    const open = snaps.flatMap(s => s.docs.map(d => d.data())).find(r => isLive(r) && !r.outAt);
+    await setGateStatus(worker, !!open, open ? open.date : undefined);
+  } catch { /* 表示用なので黙って諦める */ }
+}
+// 保存してから「出勤中」表示を合わせる（Attendance.jsx の修正・手入力・ゴミ箱・戻す用）
+export const saveRecordAndSync = async rec => { await saveRecord(rec); syncGateStatus(rec.worker); };
 
 export function useAttendanceMonth(ym) {
   const [st, setSt] = useState({ ym: null, records: [], error: null });

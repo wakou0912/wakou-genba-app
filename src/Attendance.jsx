@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { doc, getDoc } from "firebase/firestore";
 import { firestore } from "./firebase";
-import { isoDate, normDate, hm, pad, newId, WD, shiftYm, calc, fmtHM, fmtH, isLive, isInTrash, saveRecord, useAttendanceMonth, devicesOf, pendingOf, allowOf, unbindDevice, approveDevice, rejectDevice, allowNextDevice, cancelAllow, ADMIN_DEV_DOC, myDeviceId, registerAdminDevice, unbindAdminDevice } from "./attendanceData";
+import { isoDate, normDate, hm, pad, newId, WD, shiftYm, calc, fmtHM, fmtH, isLive, isInTrash, saveRecordAndSync, useAttendanceMonth, devicesOf, pendingOf, allowOf, unbindDevice, approveDevice, rejectDevice, allowNextDevice, cancelAllow, ADMIN_DEV_DOC, myDeviceId, registerAdminDevice, unbindAdminDevice } from "./attendanceData";
 
 // ─── 見た目 ───────────────────────────────────────
 const C = { bg: "#0d1520", line: "#1a2634", sub: "#546e7a", ink: "#cfd8dc", pri: "#4fc3f7", ok: "#66bb6a", ng: "#ef5350", warn: "#ffb74d", night: "#b39ddb" };
@@ -53,7 +53,7 @@ function EditModal({ rec, workers, isAdmin, defaultWorker, onClose, onDone, onEr
     try {
       const now = new Date().toISOString();
       const base = rec || { id: newId(), inGeo: null, outGeo: null, deletedAt: null, createdAt: now };
-      await saveRecord({ ...base, worker: f.worker, date: f.date, inAt: f.inAt, outAt: f.outAt || null, breakMin: +f.breakMin || 0, note: f.note, manual: true, updatedAt: now });
+      await saveRecordAndSync({ ...base, worker: f.worker, date: f.date, inAt: f.inAt, outAt: f.outAt || null, breakMin: +f.breakMin || 0, note: f.note, manual: true, updatedAt: now });
       onDone("保存しました");
     } catch (e) { onError(e); }
   };
@@ -101,7 +101,7 @@ export function AttendanceWorkerTab({ userName, att, onMsg }) {
   const done = m => { setEditing(undefined); onMsg?.(m); };
   const fail = e => onMsg?.("⚠ " + (e.message || e));
 
-  const delRec = r => run(async () => { await saveRecord({ ...r, deletedAt: new Date().toISOString(), updatedAt: new Date().toISOString() }); onMsg?.("ゴミ箱へ移動しました"); });
+  const delRec = r => run(async () => { await saveRecordAndSync({ ...r, deletedAt: new Date().toISOString(), updatedAt: new Date().toISOString() }); onMsg?.("ゴミ箱へ移動しました"); });
 
   return (
     <div style={{ padding: 16, maxWidth: 640, margin: "0 auto", fontFamily: "'Noto Sans JP',sans-serif", color: C.ink }}>
@@ -236,8 +236,8 @@ export function AttendanceAdminTab({ workers, onMsg }) {
   });
   const done = m => { setEditing(undefined); onMsg?.(m); };
   const fail = e => onMsg?.("⚠ " + (e.message || e));
-  const del = async r => { try { await saveRecord({ ...r, deletedAt: new Date().toISOString(), updatedAt: new Date().toISOString() }); onMsg?.("ゴミ箱へ移動しました"); } catch (e) { fail(e); } };
-  const restore = async r => { try { await saveRecord({ ...r, deletedAt: null, updatedAt: new Date().toISOString() }); onMsg?.("戻しました"); } catch (e) { fail(e); } };
+  const del = async r => { try { await saveRecordAndSync({ ...r, deletedAt: new Date().toISOString(), updatedAt: new Date().toISOString() }); onMsg?.("ゴミ箱へ移動しました"); } catch (e) { fail(e); } };
+  const restore = async r => { try { await saveRecordAndSync({ ...r, deletedAt: null, updatedAt: new Date().toISOString() }); onMsg?.("戻しました"); } catch (e) { fail(e); } };
 
   const showText = (title, text) => {
     try { navigator.clipboard.writeText(text).then(() => onMsg?.(title + "をコピーしました"), () => setCopy({ title, text })); } catch { setCopy({ title, text }); }

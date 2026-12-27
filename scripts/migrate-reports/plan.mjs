@@ -49,6 +49,28 @@ export function planMigration(data) {
   return { total: docs.length, months, docs, problems, notices, marks: planMarks(docs.map(d => d.data)), money, targets };
 }
 
+// 戻すとき用：reports/ ＋ reportMoney/ ＋ workerTargets/ → 前の版の db/main の形 { rows: { 名前: [日報...] }, workerTargets: { 名前: 目標 } }
+//   planMigration の逆。並びは order → 足した時刻 → id（アプリの groupRows と同じ）。ym・order は外し、請求金額を edi に戻す
+//   reports: [{ id, data }]、money: Map(id → edi)、targets: Map(名前 → 目標)
+export function planToMain(reports, money, targets) {
+  const rows = {};
+  const key = r => (typeof r.order === "number" ? r.order : Number.MAX_SAFE_INTEGER);
+  for (const { id, data } of reports) {
+    const r = { ...data, id };
+    const w = r.worker || "その他";
+    delete r.ym; delete r.order;
+    if (r.workerInRow !== undefined) { r.worker = r.workerInRow; delete r.workerInRow; }
+    r.edi = money.has(id) ? money.get(id) : ""; // 前の版の日報は請求金額がなくても edi: "" を持っている
+    (rows[w] ||= []).push({ r, o: data });
+  }
+  const out = {};
+  for (const [w, list] of Object.entries(rows)) {
+    list.sort((a, b) => key(a.o) - key(b.o) || (a.o.addedAt || a.o.assignedAt || 0) - (b.o.addedAt || b.o.assignedAt || 0) || String(a.r.id).localeCompare(String(b.r.id)));
+    out[w] = list.map(x => x.r);
+  }
+  return { rows: out, workerTargets: Object.fromEntries(targets), total: reports.length };
+}
+
 // 同じ現場の目印 reportCrew/{ym}/marks/{日付__現場__名前} = { rowId, worker, date, genba, ym }
 //   src/reportsData.js の siteKey / markId、firestore.rules の siteKey と同じ決め方（変えるときは3つとも直す）
 export const siteKey = (date, genba) => `${String(date).replace(/\//g, "-")}__${String(genba).replace(/\//g, "／")}`;

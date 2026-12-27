@@ -14,10 +14,10 @@ import { useEffect, useState } from "react";
 import { initializeApp, deleteApp } from "firebase/app";
 import {
   onAuthStateChanged, signInWithEmailAndPassword, signOut, sendPasswordResetEmail,
-  getAuth, createUserWithEmailAndPassword, inMemoryPersistence, setPersistence,
+  getAuth, connectAuthEmulator, createUserWithEmailAndPassword, inMemoryPersistence, setPersistence,
 } from "firebase/auth";
 import { collection, doc, onSnapshot, setDoc } from "firebase/firestore";
-import { auth, firestore, firebaseConfig } from "./firebase";
+import { auth, firestore, firebaseConfig, USE_EMULATOR } from "./firebase";
 
 export const memberRef = uid => doc(firestore, "members", uid);
 export const ROLES = { admin: "管理者", worker: "作業員" };
@@ -83,6 +83,7 @@ export async function createMemberAccount({ email, password, workerName, role })
   const tmp = initializeApp(firebaseConfig, "member-create-" + Date.now());
   try {
     const tmpAuth = getAuth(tmp);
+    if (USE_EMULATOR) connectAuthEmulator(tmpAuth, "http://127.0.0.1:9099", { disableWarnings: true }); // 練習用データのとき
     await setPersistence(tmpAuth, inMemoryPersistence);
     const cred = await createUserWithEmailAndPassword(tmpAuth, email.trim(), password);
     const uid = cred.user.uid;

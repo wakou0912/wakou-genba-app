@@ -74,12 +74,13 @@ service cloud.firestore {
         && request.resource.data.working is bool;
     }
 
-    // 設定（所課・単価・祝日・情報共有など）。日報（rows）はもう置かない。作ったり消したりはしない（Firebase コンソールだけ）
+    // 設定（所課・単価・祝日・情報共有など）。作ったり消したりはしない（Firebase コンソールだけ）
+    // 移しかえ後しばらくは、古い日報（rows）と月目標（workerTargets）が残っている（数日後に cleanup で消す）。
+    // 残っていても設定は保存できるように、「中にない」ではなく「変えない（足す・書きかえる・消す）」で止める
     match /db/main {
       allow read: if isMember();
       allow update: if isMember()
-        && !('rows' in request.resource.data)
-        && !('workerTargets' in request.resource.data)
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['rows', 'workerTargets'])
         && (isAdmin()
             || request.resource.data.diff(resource.data).affectedKeys()
                  .hasOnly(['infoPosts', 'infoFolders', 'extraCoworkers', 'osdFormData']));

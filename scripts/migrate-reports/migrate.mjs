@@ -18,13 +18,17 @@
 //                                                （古いアプリを止める。新しいアプリは APP_VERSION=2）
 //   node migrate.mjs crew [--yes]              … 同じ現場の目印（reportCrew/）を reports/ から作り直す。--yes なしは数を比べるだけ
 //   node migrate.mjs cleanup --yes             … verify が全部一致したときだけ、db/main から rows と workerTargets を消す（先に backups/ に保存する）
+//   node migrate.mjs cleanup --later --yes     … 新しい版を数日使った後用。日報はもう reports/ のほうが新しいので一致は見ない。
+//                                                reports/・reportMoney/・workerTargets/ に中身があることだけ確かめて、保存してから消す
+//   node migrate.mjs to-main [--yes]           … 戻すとき用。今の reports/（＋請求金額・月目標）を前の版の形で db/main に書き戻す。
+//                                                新しい版で入力した日報もそのまま前の版に戻せる（先に今の db/main を backups/ に保存する）
 //   node migrate.mjs restore-main <file> --yes … 戻すとき用。バックアップファイルの rows（請求金額入り）と workerTargets を db/main に書き戻す（reports/ などは消さない）
 //
 // エミュレーターで試すとき: FIRESTORE_EMULATOR_HOST=127.0.0.1:8181 GCLOUD_PROJECT=demo-wakou node migrate.mjs ...
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { planMigration, planMarks, sortKeys } from "./plan.mjs";
+import { planMigration, planMarks, planToMain, sortKeys } from "./plan.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
@@ -159,8 +163,25 @@ if (cmd === "backup") {
 } else if (cmd === "cleanup") {
   const { snap, data } = await readMain();
   if (!data.rows && data.workerTargets === undefined) { console.log("db/main に rows も workerTargets もありません。何もしません"); process.exit(0); }
-  const { ok, plan } = await compare(data);
-  if (!ok) { console.log("一致していないので消しません"); process.exit(1); }
+  const later = args.includes("--later");
+  let plan;
+  if (later) {
+    // 移しかえ後に新しい版で足した・直した・消した日報があるので、一致はしない。中身があることだけ確かめる
+    plan = planMigration(data);
+    const reports = await readReports();
+    const ids = new Set(reports.map(d => d.id));
+    const notInReports = plan.docs.filter(d => !ids.has(d.id)).length;
+    const nMoney = (await fdb.collection("reportMoney").count().get()).data().count;
+    const nTargets = (await fdb.collection("workerTargets").count().get()).data().count;
+    console.log(`db/main の古い日報: ${plan.total} 件 / reports の日報: ${reports.length} 件（db/main にあって reports にないもの: ${notInReports} 件。新しい版で消した日報ならそれで正しい）`);
+    console.log(`reportMoney: ${nMoney} 件 / workerTargets: ${nTargets} 人分`);
+    if (!reports.length || (plan.money.length && !nMoney) || (plan.targets.length && !nTargets)) { console.log("reports/ などが空なので消しません（移しかえが済んでいない？）"); process.exit(1); }
+    if (notInReports > plan.total / 10) { console.log("reports にない日報が多すぎる（1割より多い）ので消しません。先に中身を確かめてね"); process.exit(1); }
+  } else {
+    const res = await compare(data);
+    plan = res.plan;
+    if (!res.ok) { console.log("一致していないので消しません（新しい版を使い始めた後なら --later を付ける）"); process.exit(1); }
+  }
   if (!yes) { console.log(`db/main から rows（${plan.total} 件）と workerTargets を消すときは --yes を付けてね`); process.exit(1); }
   const file = saveBackup(`db-main_before-cleanup_${stamp()}.json`, data);
   console.log(`消す前の db/main を保存しました: ${file}`);
@@ -168,6 +189,21 @@ if (cmd === "backup") {
   await fdb.doc("db/main").update({ rows: FieldValue.delete(), workerTargets: FieldValue.delete() }, { lastUpdateTime: snap.updateTime });
   const after = (await fdb.doc("db/main").get()).data();
   console.log(`db/main から rows と workerTargets を消しました。残りのサイズ: 約 ${(Buffer.byteLength(JSON.stringify(after)) / 1024).toFixed(0)} KB`);
+} else if (cmd === "to-main") {
+  const reports = await readReports();
+  const money = new Map((await fdb.collection("reportMoney").get()).docs.map(d => [d.id, d.data().edi]));
+  const targets = new Map((await fdb.collection("workerTargets").get()).docs.map(d => [d.id, d.data().target ?? ""]));
+  const t = planToMain(reports, money, targets);
+  const size = Buffer.byteLength(JSON.stringify(t.rows)) + Buffer.byteLength(JSON.stringify(t.workerTargets));
+  console.log(`reports の日報 ${t.total} 件（${Object.keys(t.rows).length} 人）・請求金額 ${money.size} 件・月目標 ${targets.size} 人分を、db/main の rows / workerTargets に書き戻します`);
+  console.log(`rows のサイズ: 約 ${(size / 1024).toFixed(0)} KB（db/main 全体で 1024 KB まで）`);
+  if (!t.total) { console.log("reports に日報がないので何もしません"); process.exit(1); }
+  if (size > 950 * 1024) { console.log("大きすぎるので書きません"); process.exit(1); }
+  const { data: cur } = await readMain();
+  if (!yes) { console.log("書き戻すときは --yes を付けてね（先に gate で新しい版を止めておくこと）"); process.exit(1); }
+  console.log(`今の db/main を保存しました: ${saveBackup(`db-main_before-to-main_${stamp()}.json`, cur)}`);
+  await fdb.doc("db/main").update({ rows: t.rows, workerTargets: t.workerTargets });
+  console.log("書き戻しました。reports/ などは消していません。前の版のアプリに戻す手順は docs/tonight-plan.md の「戻し方」");
 } else if (cmd === "restore-main") {
   const file = args[1];
   if (!file || file.startsWith("--")) { console.log("node migrate.mjs restore-main <バックアップファイル> --yes"); process.exit(1); }
@@ -182,7 +218,7 @@ if (cmd === "backup") {
   await fdb.doc("db/main").update(data.workerTargets ? { rows: data.rows, workerTargets: data.workerTargets } : { rows: data.rows });
   console.log("書き戻しました。前のアプリ（APP_VERSION 1）に戻すときは docs/tonight-plan.md の「戻し方」を見てね");
 } else {
-  console.log("node migrate.mjs backup | plan [--file x.json] | apply --yes | verify [--file x.json] | gate [番号] [--yes] | cleanup --yes | restore-main <file> --yes");
+  console.log("node migrate.mjs backup | plan [--file x.json] | apply --yes | verify [--file x.json] | gate [番号] [--yes] | cleanup [--later] --yes | to-main [--yes] | restore-main <file> --yes");
 }
 
 // コレクションの中身が、予定（want: [{path, data}]）と同じか

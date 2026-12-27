@@ -11,13 +11,14 @@
 // コマンド（読むだけのものは何度動かしてもよい）:
 //   node migrate.mjs backup                    … 読むだけ。db/main と reports/ を丸ごと backups/ に JSON で保存して、サイズと件数を出す
 //   node migrate.mjs plan [--file x.json]      … 読むだけ。移す予定（月ごとの件数・問題）を出す。--file ならバックアップファイルから（鍵なしで動く）
-//   node migrate.mjs apply --yes               … reports/ に書き、同じ現場の目印（reportCrew/）も作る。db/main は変えない。同じ id がもうあれば止まる（上書きしない）
+//   node migrate.mjs apply --yes               … reports/ に書き、同じ現場の目印（reportCrew/）・請求金額（reportMoney/）・月目標（workerTargets/）も作る。
+//                                                db/main は変えない。同じ id の日報がもうあれば止まる（上書きしない）
 //   node migrate.mjs verify [--file x.json]    … 読むだけ。db/main（か --file）と reports/ が1件ずつ同じか確かめる
 //   node migrate.mjs gate [番号] [--yes]        … 番号なし：attendance/_app の requiredVersion を見るだけ。番号と --yes：その番号にする
 //                                                （古いアプリを止める。新しいアプリは APP_VERSION=2）
 //   node migrate.mjs crew [--yes]              … 同じ現場の目印（reportCrew/）を reports/ から作り直す。--yes なしは数を比べるだけ
-//   node migrate.mjs cleanup --yes             … verify が全部一致したときだけ、db/main から rows を消す（先に backups/ に保存する）
-//   node migrate.mjs restore-main <file> --yes … 戻すとき用。バックアップファイルの rows を db/main に書き戻す（reports/ は消さない）
+//   node migrate.mjs cleanup --yes             … verify が全部一致したときだけ、db/main から rows と workerTargets を消す（先に backups/ に保存する）
+//   node migrate.mjs restore-main <file> --yes … 戻すとき用。バックアップファイルの rows（請求金額入り）と workerTargets を db/main に書き戻す（reports/ などは消さない）
 //
 // エミュレーターで試すとき: FIRESTORE_EMULATOR_HOST=127.0.0.1:8181 GCLOUD_PROJECT=demo-wakou node migrate.mjs ...
 import fs from "node:fs";
@@ -86,6 +87,9 @@ async function compare(data) {
   if (extra.length) { ng++; console.log(`NG reports にだけある日報 ${extra.length} 件（例: ${extra.slice(0, 5).map(d => `${d.ym}/${d.id}`).join(", ")}）`); }
   const markNg = await compareMarks(got.map(d => ({ ...d.data, id: d.id })));
   if (markNg) ng++;
+  if (await compareDocs("請求金額", "reportMoney", p.money)) ng++;
+  if (data.workerTargets !== undefined && await compareDocs("月目標", "workerTargets", p.targets)) ng++;
+  if (got.some(d => "edi" in d.data)) { ng++; console.log("NG reports の日報に請求金額（edi）が入っています"); }
   console.log(ng ? `⚠ 不一致があります（${ng}）` : `全部一致しました（${p.total} 件）`);
   return { ok: ng === 0 && p.problems.length === 0, plan: p };
 }
@@ -93,6 +97,8 @@ async function compare(data) {
 if (cmd === "backup") {
   const { data, readTime } = await readMain();
   const reports = await readReports();
+  const extra = { reportMoney: (await fdb.collection("reportMoney").get()).docs.map(d => ({ id: d.id, ...d.data() })), workerTargets: (await fdb.collection("workerTargets").get()).docs.map(d => ({ id: d.id, ...d.data() })) };
+  saveBackup(`split_${readTime.replace(/[:.]/g, "-")}.json`, extra);
   const file = saveBackup(`db-main_${readTime.replace(/[:.]/g, "-")}.json`, data);
   const file2 = saveBackup(`reports_${readTime.replace(/[:.]/g, "-")}.json`, reports);
   const json = JSON.stringify(data);
@@ -120,6 +126,9 @@ if (cmd === "backup") {
   }
   console.log(`同じ現場の目印 ${p.marks.length} 件を書きます`);
   await writeMarks(p.marks);
+  console.log(`請求金額 ${p.money.length} 件・月目標 ${p.targets.length} 人分を書きます`);
+  await writeMarks(p.money);
+  await writeMarks(p.targets);
   console.log("完了。次は node migrate.mjs verify");
 } else if (cmd === "verify") {
   const data = fileArg ? readFile(fileArg) : (await readMain()).data;
@@ -149,16 +158,16 @@ if (cmd === "backup") {
   console.log(`目印を ${want.length} 件書き、いらない目印 ${stale.length} 件を消しました`);
 } else if (cmd === "cleanup") {
   const { snap, data } = await readMain();
-  if (!data.rows) { console.log("db/main に rows はもうありません。何もしません"); process.exit(0); }
+  if (!data.rows && data.workerTargets === undefined) { console.log("db/main に rows も workerTargets もありません。何もしません"); process.exit(0); }
   const { ok, plan } = await compare(data);
   if (!ok) { console.log("一致していないので消しません"); process.exit(1); }
-  if (!yes) { console.log(`db/main から rows（${plan.total} 件）を消すときは --yes を付けてね`); process.exit(1); }
+  if (!yes) { console.log(`db/main から rows（${plan.total} 件）と workerTargets を消すときは --yes を付けてね`); process.exit(1); }
   const file = saveBackup(`db-main_before-cleanup_${stamp()}.json`, data);
   console.log(`消す前の db/main を保存しました: ${file}`);
   // 読んだ後に誰かが db/main を書いていたら失敗させる（lastUpdateTime）
-  await fdb.doc("db/main").update({ rows: FieldValue.delete() }, { lastUpdateTime: snap.updateTime });
+  await fdb.doc("db/main").update({ rows: FieldValue.delete(), workerTargets: FieldValue.delete() }, { lastUpdateTime: snap.updateTime });
   const after = (await fdb.doc("db/main").get()).data();
-  console.log(`db/main から rows を消しました。残りのサイズ: 約 ${(Buffer.byteLength(JSON.stringify(after)) / 1024).toFixed(0)} KB`);
+  console.log(`db/main から rows と workerTargets を消しました。残りのサイズ: 約 ${(Buffer.byteLength(JSON.stringify(after)) / 1024).toFixed(0)} KB`);
 } else if (cmd === "restore-main") {
   const file = args[1];
   if (!file || file.startsWith("--")) { console.log("node migrate.mjs restore-main <バックアップファイル> --yes"); process.exit(1); }
@@ -170,12 +179,23 @@ if (cmd === "backup") {
   if (cur.rows) console.log("⚠ db/main にはもう rows があります。上書きします");
   if (!yes) { console.log("書き戻すときは --yes を付けてね"); process.exit(1); }
   saveBackup(`db-main_before-restore_${stamp()}.json`, cur);
-  await fdb.doc("db/main").update({ rows: data.rows });
+  await fdb.doc("db/main").update(data.workerTargets ? { rows: data.rows, workerTargets: data.workerTargets } : { rows: data.rows });
   console.log("書き戻しました。前のアプリ（APP_VERSION 1）に戻すときは docs/tonight-plan.md の「戻し方」を見てね");
 } else {
   console.log("node migrate.mjs backup | plan [--file x.json] | apply --yes | verify [--file x.json] | gate [番号] [--yes] | cleanup --yes | restore-main <file> --yes");
 }
 
+// コレクションの中身が、予定（want: [{path, data}]）と同じか
+async function compareDocs(label, col, want) {
+  const have = new Map((await fdb.collection(col).get()).docs.map(d => [`${col}/${d.id}`, d.data()]));
+  const missing = want.filter(x => !have.has(x.path));
+  const diff = want.filter(x => have.has(x.path) && JSON.stringify(sortKeys(have.get(x.path))) !== JSON.stringify(sortKeys(x.data)));
+  const wantPaths = new Set(want.map(x => x.path));
+  const extra = [...have.keys()].filter(k => !wantPaths.has(k));
+  const ok = !missing.length && !diff.length && !extra.length;
+  console.log(`${ok ? "OK" : "NG"} ${label}: 元 ${want.length} 件 / ある ${have.size} 件` + (missing.length ? ` 足りない ${missing.length}` : "") + (diff.length ? ` 中身違い ${diff.length}` : "") + (extra.length ? ` 余分 ${extra.length}` : ""));
+  return ok ? 0 : 1;
+}
 async function writeMarks(marks) {
   for (let i = 0; i < marks.length; i += 400) {
     const b = fdb.batch();
@@ -210,6 +230,7 @@ function printPlan(p, data) {
   console.log("  作業員ごと: " + Object.entries(byWorker).map(([w, n]) => `${w} ${n}`).join(" / "));
   console.log(`  請求書（ロックされる日報）: ${p.docs.filter(d => d.data.billingStatus === "請求書").length} 件`);
   console.log(`  同じ現場の目印: ${p.marks.length} 件`);
+  console.log(`  請求金額（reportMoney に分ける）: ${p.money.length} 件 / 月目標（workerTargets に分ける）: ${p.targets.length} 人分`);
   if (p.notices.length) { console.log("ℹ 直して移すもの:"); p.notices.forEach(x => console.log("  " + x)); }
   if (p.problems.length) { console.log("⚠ 先に直すもの:"); p.problems.forEach(x => console.log("  " + x)); }
   else console.log("問題なし");

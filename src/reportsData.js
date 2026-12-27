@@ -20,11 +20,16 @@
 //   作業員は、自分の目印がある日・現場のほかの人の日報だけ読めて、点検の数などだけ書ける（ルールで止める）。
 //   目印の名前の決め方はルール（firestore.rules の siteKey）・scripts/migrate-reports/plan.mjs と同じ（変えるときは3つとも直す）
 //
+// ■ 作業員に見せない項目（ドキュメントの一部だけ隠すことはできないので、別の場所に分ける）
+//   請求金額（edi）… reportMoney/{日報のid} = { edi, ym, worker }。管理者だけ読み書き。reports/ の日報には edi を入れない（ルールでも止める）
+//                     管理者の画面では読み込んだ日報に edi を足して、今までどおり r.edi で使う
+//   月目標 … workerTargets/{作業員名} = { target }。管理者は全部、作業員は自分の分だけ読める。db/main には置かない
+//
 // ■ 日報ロック
 //   請求ステータスが「請求書」になった日報は、作業員は編集・削除できない（画面でもルールでも止める）。
 //   ステータスを戻せるのは管理者だけ。
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { collection, collectionGroup, doc, getDocs, onSnapshot, query, where, writeBatch, updateDoc } from "firebase/firestore";
+import { collection, collectionGroup, doc, documentId, getDocs, onSnapshot, query, where, writeBatch, updateDoc, setDoc } from "firebase/firestore";
 import { firestore } from "./firebase";
 
 export const LOCK_STATUS = "請求書";
@@ -153,6 +158,17 @@ async function commitOps(ops, what) {
 export function useReportStore(worker) {
   const [buckets, setBuckets] = useState({}); // key（月 or "*"）→ { ready, error, rows: [] }
   const subs = useRef(new Map());
+  // 請求金額（管理者の画面だけ）：key（月 or "*" or "id:…"）→ Map(id → edi)
+  const [money, setMoney] = useState({});
+  const moneyTried = useRef(new Set());
+  useEffect(() => { ADMIN_STORE = !worker; }, [worker]);
+  const subscribeMoney = useCallback((key, q) => {
+    if (worker || subs.current.has("money:" + key)) return;
+    const unsub = onSnapshot(q, snap => {
+      setMoney(m => ({ ...m, [key]: new Map(snap.docs.map(d => [d.id, d.data().edi])) }));
+    }, err => console.error("請求金額の読み込み", key, err));
+    subs.current.set("money:" + key, unsub);
+  }, [worker]);
 
   const subscribe = useCallback((key, q) => {
     if (subs.current.has(key)) return;
@@ -172,16 +188,32 @@ export function useReportStore(worker) {
       if (!ym) continue;
       const col = collection(firestore, "reports", ym, "rows");
       subscribe(ym, worker ? query(col, where("worker", "==", worker)) : col);
+      subscribeMoney(ym, query(collection(firestore, "reportMoney"), where("ym", "==", ym)));
     }
-  }, [worker, subscribe]);
+  }, [worker, subscribe, subscribeMoney]);
 
   // 全部の月：管理者はまとめて1回（コレクショングループ）、作業員は月ごとに自分の分
   const loadAllMonths = useCallback(() => {
     if (worker) ensureMonths([...monthRange(FIRST_MONTH, addMonths(curYm(), 1)), NODATE]);
-    else subscribe("*", collectionGroup(firestore, "rows"));
-  }, [worker, ensureMonths, subscribe]);
+    else { subscribe("*", collectionGroup(firestore, "rows")); subscribeMoney("*", collection(firestore, "reportMoney")); }
+  }, [worker, ensureMonths, subscribe, subscribeMoney]);
 
   useEffect(() => { ensureMonths(initialMonths()); }, [ensureMonths]);
+  // 作業員が日報の日付を別の月に動かすと、請求金額の ym が前の月のままになる（作業員は reportMoney を書けない）。
+  // そういう日報は id で直接読む（読むだけ。管理者が次に保存したときに ym が直る）
+  useEffect(() => {
+    if (worker) return;
+    const known = new Set(Object.values(money).flatMap(m => [...m.keys()]));
+    const allReady = Object.values(buckets).every(b => b.ready);
+    if (!allReady) return;
+    const missing = Object.values(buckets).flatMap(b => b.rows).map(r => r.id).filter(id => !known.has(id) && !moneyTried.current.has(id));
+    if (!missing.length) return;
+    missing.forEach(id => moneyTried.current.add(id));
+    for (let i = 0; i < missing.length; i += 30) {
+      const chunk = missing.slice(i, i + 30);
+      subscribeMoney("id:" + chunk[0], query(collection(firestore, "reportMoney"), where(documentId(), "in", chunk)));
+    }
+  }, [buckets, money, worker, subscribeMoney]);
   useEffect(() => () => { subs.current.forEach(u => u()); subs.current.clear(); }, []);
 
   return useMemo(() => {
@@ -194,12 +226,20 @@ export function useReportStore(worker) {
       if (b.ready && !b.error) loaded.add(key);
       for (const r of b.rows) byId.set(r.id, r);
     }
+    // 管理者：請求金額を日報に足す（今までどおり r.edi で使えるように）
+    if (!worker) {
+      const edi = new Map();
+      Object.values(money).forEach(m => m.forEach((v, id) => edi.set(id, v)));
+      for (const [id, r] of byId) if (edi.has(id)) byId.set(id, { ...r, edi: edi.get(id) });
+    }
     // 管理者が全部の月を読んだ後は、どの月を選んでも読み足さなくてよい
     const allLoaded = loaded.has("*");
     const rows = [...byId.values()];
     return { rows, byId, loaded, allLoaded, ready, error, ensureMonths, loadAllMonths, worker };
-  }, [buckets, ensureMonths, loadAllMonths, worker]);
+  }, [buckets, money, ensureMonths, loadAllMonths, worker]);
 }
+// 管理者の画面のときだけ請求金額（reportMoney）を書く・消す
+let ADMIN_STORE = false;
 // コレクショングループ "rows" のうち reports/{ym}/rows にあるものだけ使う
 const inReports = d => d.ref.parent.parent?.parent?.id === "reports";
 
@@ -232,7 +272,13 @@ export function putRows(rows, byId, what = "日報の保存") {
     const ym = ymOf(r.date);
     const oldYm = old?.ym || r0.ym;
     r.ym = ym;
+    delete r.edi; // 請求金額は日報に入れない（reportMoney に分ける）
     ops.push({ op: "set", ym, id: r.id, data: clean(r) });
+    if (ADMIN_STORE && "edi" in r0) {
+      const v = r0.edi === undefined || r0.edi === null ? "" : String(r0.edi);
+      if (v !== "") ops.push({ op: "set", path: ["reportMoney", String(r.id)], data: { edi: v, ym, worker: r.worker || "" } });
+      else if (old && old.edi) ops.push({ op: "delete", path: ["reportMoney", String(r.id)] });
+    }
     if (oldYm && oldYm !== ym) ops.push({ op: "delete", ym: oldYm, id: r.id });
     ops.push(...markOps(r, old, byId));
   }
@@ -247,7 +293,11 @@ export function deleteRows(ids, byId, what = "日報の削除") {
   const ops = [];
   for (const id of ids) {
     const r = byId?.get(id);
-    if (r) { ops.push({ op: "delete", ym: r.ym || ymOf(r.date), id }); ops.push(...markOps(null, r, byId)); }
+    if (r) {
+      ops.push({ op: "delete", ym: r.ym || ymOf(r.date), id });
+      ops.push(...markOps(null, r, byId));
+      if (ADMIN_STORE) ops.push({ op: "delete", path: ["reportMoney", String(id)] });
+    }
   }
   return ops.length ? commitOps(ops, what) : Promise.resolve(true);
 }
@@ -280,7 +330,7 @@ export function reorderRows(newOrder, byId, { skipLocked = false } = {}) {
 export async function saveSettings(next, prev) {
   const changed = {};
   for (const k of Object.keys(next || {})) {
-    if (k === "rows") continue;
+    if (k === "rows" || k === "workerTargets") continue; // 日報・月目標は db/main に書かない（別の場所）
     if (next[k] !== prev?.[k] && next[k] !== undefined) changed[k] = clean(next[k]);
   }
   if (!Object.keys(changed).length) return true;
@@ -296,8 +346,12 @@ export async function saveSettings(next, prev) {
 // ─── バックアップ（全部読む） ─────────────────────
 // 管理者：全部の日報を読んで、今までのバックアップと同じ形 { ...設定, rows: {名前: [...]} } にする
 export async function readAllReports() {
-  const snap = await getDocs(collectionGroup(firestore, "rows"));
-  return snap.docs.filter(inReports).map(d => ({ ...d.data(), id: d.id, ym: d.ref.parent.parent.id }));
+  const [snap, msnap] = await Promise.all([getDocs(collectionGroup(firestore, "rows")), getDocs(collection(firestore, "reportMoney"))]);
+  const edi = new Map(msnap.docs.map(d => [d.id, d.data().edi]));
+  return snap.docs.filter(inReports).map(d => {
+    const r = { ...d.data(), id: d.id, ym: d.ref.parent.parent.id };
+    return edi.has(d.id) ? { ...r, edi: edi.get(d.id) } : r;
+  });
 }
 
 // バックアップから戻す：バックアップの日報を全部書き、バックアップに無い日報は消す（今までの「上書き」と同じ意味）
@@ -312,12 +366,17 @@ export function planRestore(backupRows, current) {
   for (const [id, r] of want) {
     const c = cur.get(id);
     const ym = ymOf(r.date);
-    const data = clean({ ...r, ym });
-    if (!c || c.ym !== ym || JSON.stringify(sortKeys(c)) !== JSON.stringify(sortKeys(data))) writes.push({ op: "set", ym, id, data });
+    const { edi, ...rest } = r;
+    const data = clean({ ...rest, ym });
+    const { edi: cEdi, ...cRest } = c || {};
+    if (!c || c.ym !== ym || JSON.stringify(sortKeys(cRest)) !== JSON.stringify(sortKeys(data))) writes.push({ op: "set", ym, id, data });
+    const v = edi === undefined || edi === null ? "" : String(edi);
+    if (v !== "" && v !== String(cEdi ?? "")) writes.push({ op: "set", path: ["reportMoney", id], data: { edi: v, ym, worker: r.worker } });
+    else if (v === "" && cEdi) deletes.push({ op: "delete", path: ["reportMoney", id] });
     if (c && c.ym !== ym) deletes.push({ op: "delete", ym: c.ym, id });
     if (hasSite(r)) writes.push({ op: "set", path: ["reportCrew", ym, "marks", markId(r.date, r.genba, r.worker)], data: { rowId: id, worker: r.worker, date: r.date, genba: r.genba, ym } });
   }
-  for (const c of current) if (!want.has(c.id)) deletes.push({ op: "delete", ym: c.ym, id: c.id });
+  for (const c of current) if (!want.has(c.id)) { deletes.push({ op: "delete", ym: c.ym, id: c.id }); if (c.edi) deletes.push({ op: "delete", path: ["reportMoney", c.id] }); }
   return { writes, deletes };
 }
 export const commitRestore = plan => commitOps([...plan.writes, ...plan.deletes], "バックアップから戻す");
@@ -337,4 +396,35 @@ export async function loadMonthsOnce(yms) {
     snap.docs.forEach(d => out.push({ ...d.data(), id: d.id, ym }));
   }
   return out;
+}
+
+// ─── 月目標（workerTargets/{作業員名} = { target }） ─────────────
+// 管理者：全員分を { 名前: 目標 } で。作業員：自分の分だけ
+export function useWorkerTargets(isAdminView, name) {
+  const [targets, setTargets] = useState({});
+  useEffect(() => {
+    if (isAdminView) {
+      return onSnapshot(collection(firestore, "workerTargets"),
+        snap => setTargets(Object.fromEntries(snap.docs.map(d => [d.id, d.data().target ?? ""]))),
+        err => console.error("月目標の読み込み", err));
+    }
+    if (!name) return undefined;
+    return onSnapshot(doc(firestore, "workerTargets", name),
+      snap => setTargets(snap.exists() ? { [name]: snap.data().target ?? "" } : {}),
+      err => console.error("月目標の読み込み", err));
+  }, [isAdminView, name]);
+  return targets;
+}
+// 管理者が月目標を変えたとき：変わった人の分だけ書く
+export async function saveWorkerTargets(next, prev) {
+  try {
+    for (const [w, v] of Object.entries(next || {})) {
+      if ((prev || {})[w] === v) continue;
+      await setDoc(doc(firestore, "workerTargets", w), { target: v ?? "" });
+    }
+    return true;
+  } catch (err) {
+    reportError(err, "月目標の保存");
+    return false;
+  }
 }

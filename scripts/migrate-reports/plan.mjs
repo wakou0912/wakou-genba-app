@@ -1,9 +1,11 @@
 // db/main のデータ → reports/{yyyy-mm}/rows/{id} に書く予定（純関数。Firestore には触らない）
 //   rows は { 作業員名: [日報, ...] } の形。日報の date は "2026/12/23" または "2026-12-23"
 //   日付のない日報は reports/_nodate/rows/{id} に入れる（消さない）
-//   アプリ側（src/reportsData.js）と同じ形：{ ...日報, id, worker, ym, order }
+//   アプリ側（src/reportsData.js）と同じ形：{ ...日報, id, worker, ym, order }（請求金額 edi は入れない）
+//   請求金額は reportMoney/{id} = { edi, ym, worker }、月目標は workerTargets/{名前} = { target } に分ける（作業員に見せないため）
 export function planMigration(data) {
   const docs = [];
+  const money = [];
   const problems = [];
   const notices = [];
   const seen = new Map();
@@ -30,6 +32,8 @@ export function planMigration(data) {
       const out = { ...r, id: id2, worker, ym, order: i };
       if (id2 !== id) out.idBefore = id;
       if (r.worker !== undefined && r.worker !== worker) out.workerInRow = r.worker;
+      delete out.edi;
+      if (r.edi !== undefined && r.edi !== null && String(r.edi) !== "") money.push({ path: `reportMoney/${id2}`, id: id2, data: { edi: String(r.edi), ym, worker } });
       const size = Buffer.byteLength(JSON.stringify(out));
       if (size > 900 * 1024) problems.push(`id "${id2}" が大きすぎます（${Math.round(size / 1024)}KB）`);
       docs.push({ path: `reports/${ym}/rows/${id2}`, id: id2, ym, data: out });
@@ -38,7 +42,11 @@ export function planMigration(data) {
   const byMonth = {};
   docs.forEach(d => { byMonth[d.ym] = (byMonth[d.ym] || 0) + 1; });
   const months = Object.keys(byMonth).sort().map(ym => ({ ym, count: byMonth[ym] }));
-  return { total: docs.length, months, docs, problems, notices, marks: planMarks(docs.map(d => d.data)) };
+  const targets = Object.entries((data && data.workerTargets) || {}).map(([name, v]) => {
+    if (!name || name.includes("/")) { problems.push(`月目標の名前 "${name}" はドキュメント名に使えません`); return null; }
+    return { path: `workerTargets/${name}`, name, data: { target: v ?? "" } };
+  }).filter(Boolean);
+  return { total: docs.length, months, docs, problems, notices, marks: planMarks(docs.map(d => d.data)), money, targets };
 }
 
 // 同じ現場の目印 reportCrew/{ym}/marks/{日付__現場__名前} = { rowId, worker, date, genba, ym }

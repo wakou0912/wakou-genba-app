@@ -7,7 +7,8 @@ rules_version = '2';
 //       同じ現場に反映：自分の日報がある日・同じ現場のほかの人の日報だけ読めて、点検の数など（下の SYNC_PROTECTED 以外）だけ書ける
 //     出退勤 … 読むのはメンバー全員（今までと同じ）。書けるのは自分の記録で、日付が日本時間の「今日から7日前〜今日」のものだけ
 //     経費・端末 … 自分の名前の分だけ
-// ・db/main は設定だけ（日報 rows は置かない）。作業員が変えられるのは情報共有・応援者・OSD調査票の項目だけ
+// ・db/main は設定だけ（日報 rows・月目標 workerTargets は置かない）。作業員が変えられるのは情報共有・応援者・OSD調査票の項目だけ
+// ・作業員に見せない項目は別の場所：請求金額 reportMoney/{日報id}（管理者だけ）、月目標 workerTargets/{名前}（作業員は自分の分だけ読める）
 // 反映前に今のルールを控えておくこと（元に戻すときは控えを貼り戻す）。手順は docs/tonight-plan.md
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -78,6 +79,7 @@ service cloud.firestore {
       allow read: if isMember();
       allow update: if isMember()
         && !('rows' in request.resource.data)
+        && !('workerTargets' in request.resource.data)
         && (isAdmin()
             || request.resource.data.diff(resource.data).affectedKeys()
                  .hasOnly(['infoPosts', 'infoFolders', 'extraCoworkers', 'osdFormData']));
@@ -90,6 +92,7 @@ service cloud.firestore {
         return request.resource.data.id == id
           && request.resource.data.ym == ym
           && request.resource.data.worker is string
+          && !('edi' in request.resource.data)   // 請求金額は日報に入れない（reportMoney に分ける。管理者も）
           && (ym == '_nodate' || ym.matches('^[0-9]{4}-[0-9]{2}$'));
       }
       // 同じ現場に反映で、ほかの人の日報では変えてはいけない項目（点検の数・科目などだけ書ける）
@@ -135,6 +138,17 @@ service cloud.firestore {
       allow create, update: if validMark(request.resource.data)
         && (isAdmin() || (isMember() && request.resource.data.worker == myName() && rowBacks(request.resource.data)));
       allow delete: if isAdmin() || (isMember() && resource.data.worker == myName());
+    }
+
+    // 請求金額（日報の id ごと）{ edi, ym, worker }。管理者だけ
+    match /reportMoney/{id} {
+      allow read, write: if isAdmin();
+    }
+
+    // 月目標 { target }。管理者は全員分、作業員は自分の分だけ読める。書くのは管理者だけ
+    match /workerTargets/{name} {
+      allow read: if isAdmin() || (isMember() && name == myName());
+      allow write: if isAdmin();
     }
 
     // 全部の月をまとめて読む（管理者のバックアップ・全部の月を読む）。"rows" という名前のコレクションは日報だけで使う

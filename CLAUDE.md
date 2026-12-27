@@ -90,6 +90,6 @@
 - 書くときは変えた日報だけ（`putRows` / `addRows` / `deleteRows` / `patchRows` / `reorderRows`）。`db/main` は変えた項目だけ `updateDoc`（`lsSave` → `saveSettings`）。`setDoc` で丸ごと上書きしない。
 - 日報ロック：請求ステータスが「請求書」の日報は、作業員は編集・削除できない（画面とルールの両方）。戻せるのは管理者だけ。
 - 同じ現場に反映（作業員）：`reportCrew/{yyyy-mm}/marks/{日付__現場__名前}` の目印で、自分の日報がある日・同じ現場のほかの人の日報だけ読めて、点検の数など（`SYNC_PROTECTED` 以外）だけ書ける。目印は putRows / deleteRows が日報と同じまとめ書き込みで書く。目印の名前の決め方は reportsData.js・plan.mjs・firestore.rules の3か所で同じにする。ずれたら `node migrate.mjs crew --yes` で作り直す。
-- Firestore はドキュメントの中の一部の項目だけ隠すことはできない。作業員が読める日報（自分の分・同じ現場の分）は、請求金額（edi）なども含めて全部の項目が見える。
+- Firestore はドキュメントの中の一部の項目だけ隠すことはできない。作業員に見せない項目は別の場所に分ける：請求金額は `reportMoney/{日報id}`（管理者だけ。reports/ の日報には edi を入れない＝ルールで拒否）、月目標は `workerTargets/{名前}`（作業員は自分の分だけ。db/main に置かない）。管理者の画面では読み込んだ日報に edi を足して今までどおり `r.edi` で使う。
 - 移しかえスクリプトは `scripts/migrate-reports/`、今夜の手順と戻し方は `docs/tonight-plan.md`。保存の形を変えたら `APP_VERSION`（UpdateGate.jsx）を上げて、`attendance/_app` の `requiredVersion` を同じ数にする。
 - ルールを変えたら、エミュレーターで試す（Java 25 以上と firebase-tools が要る。本番には反映しない）。

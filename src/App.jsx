@@ -1,4 +1,4 @@
-import { useState, useRef, useCallback, useEffect } from "react";
+import { useState, useRef, useCallback, useEffect, useMemo } from "react";
 import * as XLSX from "xlsx";
 import { firestore, storage } from "./firebase";
 import { doc, setDoc, onSnapshot } from "firebase/firestore";
@@ -410,19 +410,31 @@ function getKubun(ds, ts) {
   if (isNight)        return {label:"平日夜間",color:"#81d4fa",bg:"#0a1a2a"};
   return                     {label:"平日",    color:"#a5d6a7",bg:"#0a1a0f"};
 }
-function computeAke(row, allRows) {
+// 「明け」判定用の索引：作業員 → 夜（18時〜翌6時前）に始まった日報の日付の集まり
+// 前は1件ごとに全件を見ていた（全件×全件）。先に1回だけ作って、作業員＋日付で引く
+// キーは日報の worker / date の値そのもの（Map なので undefined と "undefined" も区別する。前の === 比較と同じ）
+function buildAkeIndex(allRows) {
+  const idx = new Map();
+  for (const r2 of allRows) {
+    if (!r2.startTime) continue;
+    const h2 = parseInt(r2.startTime.split(":")[0], 10);
+    if (isNaN(h2) || !(h2 >= 18 || h2 < 6)) continue;
+    let dates = idx.get(r2.worker);
+    if (!dates) { dates = new Set(); idx.set(r2.worker, dates); }
+    dates.add(r2.date);
+  }
+  return idx;
+}
+// 朝（6〜12時）に始まった日報で、同じ作業員の前の日に夜の日報があれば「明け」
+function computeAke(row, akeIndex) {
   if (!row.startTime || !row.date) return false;
   const h = parseInt(row.startTime.split(":")[0], 10);
   if (isNaN(h) || h < 6 || h >= 12) return false;
   const d = parseDate(row.date);
   if (!d) return false;
   const prev = new Date(d); prev.setDate(prev.getDate() - 1);
-  const prevStr = fmtDate(prev);
-  return allRows.some(r2 => {
-    if (r2.worker !== row.worker || r2.date !== prevStr || !r2.startTime) return false;
-    const h2 = parseInt(r2.startTime.split(":")[0], 10);
-    return !isNaN(h2) && (h2 >= 18 || h2 < 6);
-  });
+  const dates = akeIndex.get(row.worker);
+  return !!dates && dates.has(fmtDate(prev));
 }
 
 // 日付ごとのグループ（現場がない日も含めて、最初〜最後の日付を1日ずつ全部出す）
@@ -1661,12 +1673,14 @@ function WorkerView({user, db, setDb, onLogout}) {
     return ms.includes(cur)?cur:(ms[0]||"");
   });
 
-  const _allRowsForAke = Object.values(db.rows||{}).flat();
-  const myRows = (db.rows?.[user.name]||[]).map(r=>({...r, ake: r.ake || computeAke(r, _allRowsForAke)}));
+  // db.rows が変わったときだけ計算し直す（入力やタブ切り替えのたびに全件を計算しない）
+  const _allRowsForAke = useMemo(()=>Object.values(db.rows||{}).flat(), [db.rows]);
+  const akeIndex = useMemo(()=>buildAkeIndex(_allRowsForAke), [_allRowsForAke]);
+  const myRows = useMemo(()=>(db.rows?.[user.name]||[]).map(r=>({...r, ake: r.ake || computeAke(r, akeIndex)})), [db.rows, user.name, akeIndex]);
   const sections = db.sections || DEFAULT_SECTIONS;
   const showMsg = text => { setMsg(text); setTimeout(()=>setMsg(""),3000); };
   const att = useMyAttendance(user.name);
-  const workerMonths = [...new Set(myRows.map(r=>r.date?.slice(0,7)).filter(Boolean))].sort().reverse();
+  const workerMonths = useMemo(()=>[...new Set(myRows.map(r=>r.date?.slice(0,7)).filter(Boolean))].sort().reverse(), [myRows]);
 
   const persist = (rows) => {
     const newDb = {...db, rows:{...db.rows, [user.name]:rows}};
@@ -1711,15 +1725,15 @@ function WorkerView({user, db, setDb, onLogout}) {
     persist([...others,...newRows]);
   };
 
-  const sorted = sortByDate(myRows);
-  const filtered = sorted.filter(r=>{
+  const sorted = useMemo(()=>sortByDate(myRows), [myRows]);
+  const filtered = useMemo(()=>sorted.filter(r=>{
     if (filterMonth && !r.date?.startsWith(filterMonth)) return false;
     if (searchGenba && !r.genba?.includes(searchGenba)) return false;
     if (searchEigyo && !(r.eigyoList||[]).some(e=>e.includes(searchEigyo)) && !(r.eigyo||"").includes(searchEigyo)) return false;
     if (searchDateFrom && r.date < searchDateFrom.replace(/-/g,"/")) return false;
     if (searchDateTo && r.date > searchDateTo.replace(/-/g,"/")) return false;
     return true;
-  });
+  }), [sorted, filterMonth, searchGenba, searchEigyo, searchDateFrom, searchDateTo]);
 
   const totalYotei = filtered.reduce((s,r)=>s+(parseFloat(r.yotei)||0),0);
   const SPRIO = ["ワコウ","施工管理","点検","工事","調査","その他"];
@@ -2265,7 +2279,6 @@ function AdminView({db, setDb, onLogout}) {
   const [selectedAddWorker, setSelectedAddWorker] = useState(WORKERS[0]);
   const [selectedRows, setSelectedRows] = useState(new Set());
   const toggleRowSelect = (id) => setSelectedRows(p=>{ const n=new Set(p); n.has(id)?n.delete(id):n.add(id); return n; });
-  const selectAllRows = () => setSelectedRows(new Set((tab==="filter"?filterTabRows:duplicateGenbaRows).map(r=>r.id)));
   const clearRowSelect = () => setSelectedRows(new Set());
   const deleteSelectedRows = () => {
     if(selectedRows.size===0) return;
@@ -2303,11 +2316,21 @@ function AdminView({db, setDb, onLogout}) {
   const attAdmin = useAttendanceMonth(filterMonth ? filterMonth.replace("/","-") : isoDate().slice(0,7));
   const sections = db.sections || DEFAULT_SECTIONS;
 
-  const rawRows = Object.values(db.rows||{}).flat();
-  const allRows = rawRows.map(r=>({...r, ake: r.ake || computeAke(r, rawRows)}));
-  const months = [...new Set(allRows.map(r=>r.date?.slice(0,7)).filter(Boolean))].sort().reverse();
+  // db.rows が変わったときだけ計算し直す（入力やタブ切り替えのたびに全件を計算しない）
+  const rawRows = useMemo(()=>Object.values(db.rows||{}).flat(), [db.rows]);
+  const allRows = useMemo(()=>{
+    const akeIndex = buildAkeIndex(rawRows);
+    return rawRows.map(r=>({...r, ake: r.ake || computeAke(r, akeIndex)}));
+  }, [rawRows]);
+  const months = useMemo(()=>[...new Set(allRows.map(r=>r.date?.slice(0,7)).filter(Boolean))].sort().reverse(), [allRows]);
+  // 「重複現場」用：全件での現場名ごとの件数（前はフィルタータブで1行ごとに全件を数え直していた）
+  const genbaCountAll = useMemo(()=>{
+    const gc={};
+    allRows.forEach(x=>{ if(x.genba)gc[x.genba]=(gc[x.genba]||0)+1; });
+    return gc;
+  }, [allRows]);
 
-  const displayRows = sortByDate(allRows.filter(r=>{
+  const displayRows = useMemo(()=>sortByDate(allRows.filter(r=>{
     if (filterWorker!=="全員"&&r.worker!==filterWorker) return false;
     if (filterMonth&&!r.date?.startsWith(filterMonth)) return false;
     if (searchGenba&&!r.genba?.includes(searchGenba)) return false;
@@ -2316,18 +2339,18 @@ function AdminView({db, setDb, onLogout}) {
     if (searchDateTo&&r.date>searchDateTo.replace(/-/g,"/")) return false;
     if (filterAke&&!r.ake) return false;
     return true;
-  }));
+  })), [allRows, filterWorker, filterMonth, searchGenba, searchEigyo, searchDateFrom, searchDateTo, filterAke]);
   // 同名現場名が2件以上あるものだけ抽出
-  const duplicateGenbaRows = (() => {
+  const duplicateGenbaRows = useMemo(() => {
     if (!filterDuplicate) return displayRows;
     const genbaCount = {};
     displayRows.forEach(r=>{ if(r.genba) genbaCount[r.genba]=(genbaCount[r.genba]||0)+1; });
     const dupNames = new Set(Object.keys(genbaCount).filter(k=>genbaCount[k]>=2));
     return displayRows.filter(r=>dupNames.has(r.genba));
-  })();
+  }, [displayRows, filterDuplicate]);
 
   // フィルタータブ用の絞り込み
-  const filterTabRows = sortByDate(allRows.filter(r=>{
+  const filterTabRows = useMemo(()=>sortByDate(allRows.filter(r=>{
     if (filterWorker!=="全員"&&r.worker!==filterWorker) return false;
     if (filterMonth&&!r.date?.startsWith(filterMonth)) return false;
     if (ftSubjects.length>0 && !ftSubjects.some(s=>(r.subjects||[]).includes(s))) return false;
@@ -2337,13 +2360,10 @@ function AdminView({db, setDb, onLogout}) {
     if (ftReport && (r.reportStatus||"未実施")!==ftReport) return false;
     if (ftBilling && (r.billingStatus||"未実施")!==ftBilling) return false;
     if (ftAke && !r.ake) return false;
-    if (ftDup) {
-      const gc={};
-      allRows.forEach(x=>{ if(x.genba)gc[x.genba]=(gc[x.genba]||0)+1; });
-      if ((gc[r.genba]||0)<2) return false;
-    }
+    if (ftDup && (genbaCountAll[r.genba]||0)<2) return false;
     return true;
-  }));
+  })), [allRows, filterWorker, filterMonth, ftSubjects, ftWorkers, ftSection, sections, ftEigyo, ftReport, ftBilling, ftAke, ftDup, genbaCountAll]);
+  const selectAllRows = () => setSelectedRows(new Set((tab==="filter"?filterTabRows:duplicateGenbaRows).map(r=>r.id)));
   const ftEigyoOptions = ftSection ? (sections[ftSection]||[]) : [];
   const toggleFtSubject = s => setFtSubjects(p=>p.includes(s)?p.filter(x=>x!==s):[...p,s]);
   const toggleFtWorker = w => setFtWorkers(p=>p.includes(w)?p.filter(x=>x!==w):[...p,w]);
@@ -2576,7 +2596,7 @@ function AdminView({db, setDb, onLogout}) {
     const blob = new Blob([JSON.stringify(data, null, 2)], {type:"application/json"});
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
-    const date = new Date().toISOString().slice(0,10);
+    const date = isoDate(); // 日本時間の今日（前は toISOString＝UTC で、朝9時前は前の日の日付になっていた）
     a.href = url; a.download = `genba_backup_${date}.json`; a.click();
     URL.revokeObjectURL(url);
     showMsg("✓ バックアップを書き出しました");
@@ -3328,7 +3348,8 @@ function HolidayEditor({db, setDb, showMsg}) {
 function InspectionSummary({allRows, exportPDF, prices={}, onEdit, extraCoworkers=[]}) {
   const workerOptions = [...WORKERS.filter(w=>w!=="その他"), ...extraCoworkers];
   const [filterType, setFilterType] = useState("");
-  const [filterMonth, setFilterMonth] = useState(()=>new Date().toISOString().slice(0,7).replace("-","/"));
+  // 最初に出す月は日本時間の今月（前は toISOString＝UTC で、毎月1日の0〜9時は先月になっていた）
+  const [filterMonth, setFilterMonth] = useState(()=>isoDate().slice(0,7).replace("-","/"));
   const [filterWorker, setFilterWorker] = useState("");
   const [searchGenba, setSearchGenba] = useState("");
   const [selected, setSelected] = useState(new Set());
@@ -3340,16 +3361,17 @@ function InspectionSummary({allRows, exportPDF, prices={}, onEdit, extraCoworker
   const selectAll = (ids) => setSelected(new Set(ids));
   const clearAll = () => setSelected(new Set());
 
-  const months = [...new Set(allRows.map(r=>r.date?.slice(0,7)).filter(Boolean))].sort().reverse();
+  const months = useMemo(()=>[...new Set(allRows.map(r=>r.date?.slice(0,7)).filter(Boolean))].sort().reverse(), [allRows]);
 
-  const teikiRows = allRows.filter(r=>{
+  // 下の genbas（金額・区分）は祝日（HOLIDAYS）にも左右されるので、使い回さずに毎回計算する（絞り込んだ月の分だけなので軽い）
+  const teikiRows = useMemo(()=>allRows.filter(r=>{
     if(!(r.subjects||[]).includes("点検")) return false;
     if(filterType && !(r.inspectionTypes||[]).includes(filterType)) return false;
     if(filterMonth && !r.date?.startsWith(filterMonth)) return false;
     if(filterWorker && r.worker!==filterWorker) return false;
     if(searchGenba && !r.genba?.includes(searchGenba)) return false;
     return true;
-  });
+  }), [allRows, filterType, filterMonth, filterWorker, searchGenba]);
 
   // 1行1カード（同じ現場名でも別々に表示）
   const genbas = teikiRows.map(r=>{

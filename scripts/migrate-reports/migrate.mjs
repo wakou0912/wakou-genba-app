@@ -20,6 +20,7 @@
 //   node migrate.mjs cleanup --yes             … verify が全部一致したときだけ、db/main から rows と workerTargets を消す（先に backups/ に保存する）
 //   node migrate.mjs cleanup --later --yes     … 新しい版を数日使った後用。日報はもう reports/ のほうが新しいので一致は見ない。
 //                                                reports/・reportMoney/・workerTargets/ に中身があることだけ確かめて、保存してから消す
+//   node migrate.mjs members                   … 読むだけ。新しいルールでログイン・端末チェックが通るか、members / gate / attendance_devices の中身を確かめる
 //   node migrate.mjs to-main [--yes]           … 戻すとき用。今の reports/（＋請求金額・月目標）を前の版の形で db/main に書き戻す。
 //                                                新しい版で入力した日報もそのまま前の版に戻せる（先に今の db/main を backups/ に保存する）
 //   node migrate.mjs restore-main <file> --yes … 戻すとき用。バックアップファイルの rows（請求金額入り）と workerTargets を db/main に書き戻す（reports/ などは消さない）
@@ -189,6 +190,39 @@ if (cmd === "backup") {
   await fdb.doc("db/main").update({ rows: FieldValue.delete(), workerTargets: FieldValue.delete() }, { lastUpdateTime: snap.updateTime });
   const after = (await fdb.doc("db/main").get()).data();
   console.log(`db/main から rows と workerTargets を消しました。残りのサイズ: 約 ${(Buffer.byteLength(JSON.stringify(after)) / 1024).toFixed(0)} KB`);
+} else if (cmd === "members") {
+  // 新しいルールでは「members/{uid} があり、role が admin か worker、disabled が true でない（項目がなくてもよい）」の人だけが
+  // 日報・出退勤・端末登録などを読み書きできる。端末の登録先は attendance_devices/{workerName}
+  const members = (await fdb.collection("members").get()).docs.map(d => ({ uid: d.id, ...d.data() }));
+  const gate = new Map((await fdb.collection("gate").get()).docs.map(d => [d.id, d.data()]));
+  const devs = (await fdb.collection("attendance_devices").get()).docs.map(d => ({ id: d.id, ...d.data() }));
+  const wl = (await fdb.doc("attendance/_workers").get()).data()?.list || [];
+  const workerNames = wl.map(w => (typeof w === "string" ? w : w?.name)).filter(Boolean);
+  let ng = 0;
+  console.log(`members ${members.length} 人 / gate ${gate.size} 件 / attendance_devices ${devs.length} 件 / 作業員の一覧 ${workerNames.length} 人`);
+  for (const mb of members) {
+    const probs = [];
+    if (!["admin", "worker"].includes(mb.role)) probs.push(`role が "${mb.role}"（admin か worker でないと何も読めない）`);
+    if (mb.disabled === true) probs.push("停止中（disabled: true）");
+    if (mb.role === "worker" && !mb.workerName) probs.push("workerName がない");
+    if (mb.workerName && mb.workerName.includes("/")) probs.push("workerName に / が入っている（端末・経費などのドキュメント名に使えない）");
+    const g = gate.get(mb.uid);
+    if (mb.role === "worker" && !g) probs.push("gate に名前がない（名前の一覧に出ない）");
+    if (g && mb.workerName && g.name !== mb.workerName) probs.push(`gate の名前 "${g.name}" と workerName "${mb.workerName}" が違う（ログインはできるが「このアカウントは〜さんのもの」と言われる）`);
+    if (mb.role === "worker" && workerNames.length && !workerNames.includes(mb.workerName)) probs.push("作業員の一覧（attendance/_workers）にいない");
+    const dev = devs.find(d => d.id === mb.workerName);
+    const nDev = dev ? (Array.isArray(dev.devices) ? dev.devices.length : dev.deviceId ? 1 : 0) : 0;
+    const stop = mb.disabled === true;
+    if (probs.length && !stop) ng++;
+    console.log(`${probs.length ? (stop ? "停止" : "NG") : "OK"} ${mb.workerName || "(名前なし)"}（${mb.role}） 端末 ${nDev} 台${probs.length ? " … " + probs.join(" / ") : ""}`);
+  }
+  const names = new Set(members.map(mb => mb.workerName));
+  const orphan = devs.filter(d => d.id !== "_admin" && !names.has(d.id));
+  if (orphan.length) console.log(`（参考）端末の登録はあるが members にいない名前: ${orphan.map(d => d.id).join(", ")}（その名前でログインする人がいなければ問題ない）`);
+  const adminDev = devs.find(d => d.id === "_admin");
+  console.log(`管理者端末（_admin）: ${adminDev ? (adminDev.devices || []).length + " 台" : "なし"}`);
+  console.log(ng ? `⚠ 直したほうがいい人が ${ng} 人います（ルールを出す前に、ログイン管理タブか Firebase コンソールで直す）` : "全員、新しいルールでログイン・端末チェックが通る形です");
+  process.exit(ng ? 1 : 0);
 } else if (cmd === "to-main") {
   const reports = await readReports();
   const money = new Map((await fdb.collection("reportMoney").get()).docs.map(d => [d.id, d.data().edi]));
@@ -218,7 +252,7 @@ if (cmd === "backup") {
   await fdb.doc("db/main").update(data.workerTargets ? { rows: data.rows, workerTargets: data.workerTargets } : { rows: data.rows });
   console.log("書き戻しました。前のアプリ（APP_VERSION 1）に戻すときは docs/tonight-plan.md の「戻し方」を見てね");
 } else {
-  console.log("node migrate.mjs backup | plan [--file x.json] | apply --yes | verify [--file x.json] | gate [番号] [--yes] | cleanup [--later] --yes | to-main [--yes] | restore-main <file> --yes");
+  console.log("node migrate.mjs backup | plan [--file x.json] | apply --yes | verify [--file x.json] | gate [番号] [--yes] | cleanup [--later] --yes | members | to-main [--yes] | restore-main <file> --yes");
 }
 
 // コレクションの中身が、予定（want: [{path, data}]）と同じか

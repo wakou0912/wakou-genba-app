@@ -8,6 +8,7 @@
 //
 // ■ 打刻レコード
 //   { id, worker, date:'YYYY-MM-DD', inAt:'HH:MM', outAt:'HH:MM'|null,
+//   ※手入力（追加・修正）のときは content（内容：何の作業・どこの現場か）と reason（理由：なぜ手入力したか）が必須。
 //   ※現場（日報）とは紐付けない。1日1回の出勤・退勤を記録する。
 //     breakMin, inGeo:{lat,lng,acc}|null, outGeo, manual, note, deletedAt:ISO|null, createdAt, updatedAt }
 //
@@ -81,6 +82,60 @@ export async function syncGateStatus(worker) {
 }
 // 保存してから「出勤中」表示を合わせる（Attendance.jsx の修正・手入力・ゴミ箱・戻す用）
 export const saveRecordAndSync = async rec => { await saveRecord(rec); syncGateStatus(rec.worker); };
+
+// ─── 時間かぶり ──────────────────────────────────
+// 打刻の時刻はどれも日本時間の「日付＋時:分」。比べやすいように「1970/1/1 0:00 からの分」に直す（日本時間の壁時計のまま）
+const dayIndex = iso => { const [y, m, d] = String(iso).split("-").map(Number); return Date.UTC(y, m - 1, d) / 86400000; };
+export const nowAbsMin = () => Math.floor(Date.now() / 60000) + 9 * 60; // 今（日本時間）を同じ物差しで
+// 記録の [開始, 終了) を分で返す
+//   ・退勤が出勤より前の時刻なら、退勤は翌日（夜勤）。calc() と同じ扱い
+//   ・勤務中（退勤なし）は今の時刻まで勤務しているとみなす
+export function spanOf(r, nowMin = nowAbsMin()) {
+  const base = dayIndex(r.date) * 1440;
+  const s = base + toMin(r.inAt);
+  if (!r.outAt) return [s, Math.max(s, nowMin)];
+  let e = base + toMin(r.outAt);
+  if (e < s) e += 1440;
+  return [s, e];
+}
+// 1分でも重なったら「かぶり」（片方の退勤とちょうど同じ時刻に出勤するのは重なりにしない）
+export function isOverlap(a, b, nowMin = nowAbsMin()) {
+  const [s1, e1] = spanOf(a, nowMin), [s2, e2] = spanOf(b, nowMin);
+  return s1 < e2 && s2 < e1;
+}
+// rec とかぶっている記録（同じ人・削除されていない・自分以外）を1件返す。なければ null
+export function findOverlap(rec, records, nowMin = nowAbsMin()) {
+  return records.find(r => r.id !== rec.id && r.worker === rec.worker && isLive(r) && isOverlap(rec, r, nowMin)) || null;
+}
+// 一覧に「⚠ 時間かぶり」を出す用：かぶりのある記録の id の集まり
+export function overlapIds(records, nowMin = nowAbsMin()) {
+  const ids = new Set();
+  const byWorker = {};
+  records.filter(isLive).forEach(r => { (byWorker[r.worker] = byWorker[r.worker] || []).push(r); });
+  Object.values(byWorker).forEach(rs => {
+    for (let i = 0; i < rs.length; i++) for (let j = i + 1; j < rs.length; j++) {
+      if (rs[i].id !== rs[j].id && isOverlap(rs[i], rs[j], nowMin)) { ids.add(rs[i].id); ids.add(rs[j].id); }
+    }
+  });
+  return ids;
+}
+// 「12月22日 23:00〜08:00」
+export const recLabel = r => { const [, m, d] = String(r.date).split("-").map(Number); return `${m}月${d}日 ${r.inAt}〜${r.outAt || "勤務中"}`; };
+export const overlapMessage = (r, tail = "保存できません") => `${recLabel(r)} の記録と時間がかぶっているので${tail}`;
+// 保存の前に Firestore から読んで確かめる（読むだけ）。前の月・その月・次の月を見る（夜勤の月またぎ用）
+export async function checkOverlap(rec) {
+  const ym = rec.date.slice(0, 7);
+  const snaps = await Promise.all([shiftYm(ym, -1), ym, shiftYm(ym, 1)].map(m =>
+    getDocs(query(collection(firestore, "attendance", m, "records"), where("worker", "==", rec.worker)))));
+  return findOverlap(rec, snaps.flatMap(s => s.docs.map(d => d.data())));
+}
+
+// ─── 作業員が自分で直せる範囲 ─────────────────────
+// 今日から7日前までの日付（日本時間）。それより前は管理者に頼む
+export const WORKER_EDIT_DAYS = 7;
+export const workerEditFrom = () => isoDate(new Date(Date.now() - WORKER_EDIT_DAYS * 86400000));
+export const canWorkerEdit = date => !!date && date >= workerEditFrom() && date <= isoDate();
+export const WORKER_LOCK_MSG = "1週間を過ぎた記録は管理者に連絡してください";
 
 export function useAttendanceMonth(ym) {
   const [st, setSt] = useState({ ym: null, records: [], error: null });
@@ -270,12 +325,15 @@ export function useMyAttendance(userName) {
     const now = new Date();
     const geo = await getGeo();
     if (kind === "in") {
-      if (open) throw new Error("すでに勤務中です");
+      if (open) throw new Error(`すでに勤務中です（${recLabel(open)}）`);
       const rec = {
         id: newId(), worker: userName, date: isoDate(now), inAt: hm(now), outAt: null,
         breakMin: 0, inGeo: geo, outGeo: null, manual: false, note: (memo || "").trim(),
         deletedAt: null, createdAt: now.toISOString(), updatedAt: now.toISOString(),
       };
+      // 手入力の記録（例: 今日 8:00〜17:00）の途中で出勤を押したときも止める。今月と先月の記録で確かめる
+      const hit = findOverlap(rec, records);
+      if (hit) throw new Error(overlapMessage(hit));
       await saveRecord(rec);
       setGateStatus(userName, true, rec.date); // 名前を選ぶ画面の「出勤中」表示
       return rec;

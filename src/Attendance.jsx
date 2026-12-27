@@ -1,12 +1,13 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { doc, getDoc } from "firebase/firestore";
 import { firestore } from "./firebase";
-import { isoDate, normDate, hm, pad, newId, WD, shiftYm, calc, fmtHM, fmtH, isLive, isInTrash, saveRecordAndSync, useAttendanceMonth, devicesOf, pendingOf, allowOf, unbindDevice, approveDevice, rejectDevice, allowNextDevice, cancelAllow, ADMIN_DEV_DOC, myDeviceId, registerAdminDevice, unbindAdminDevice } from "./attendanceData";
+import { isoDate, normDate, hm, pad, newId, WD, shiftYm, calc, fmtHM, fmtH, isLive, isInTrash, saveRecordAndSync, useAttendanceMonth,
+  checkOverlap, overlapMessage, overlapIds, recLabel, canWorkerEdit, workerEditFrom, WORKER_LOCK_MSG, devicesOf, pendingOf, allowOf, unbindDevice, approveDevice, rejectDevice, allowNextDevice, cancelAllow, ADMIN_DEV_DOC, myDeviceId, registerAdminDevice, unbindAdminDevice } from "./attendanceData";
 
 // ─── 見た目 ───────────────────────────────────────
 const C = { bg: "#0d1520", line: "#1a2634", sub: "#546e7a", ink: "#cfd8dc", pri: "#4fc3f7", ok: "#66bb6a", ng: "#ef5350", warn: "#ffb74d", night: "#b39ddb" };
 const btn = { padding: "8px 14px", borderRadius: 7, border: "none", fontSize: 12, fontWeight: 600, cursor: "pointer", fontFamily: "inherit" };
-const inp = { background: "#0a1018", border: `1px solid ${C.line}`, borderRadius: 5, padding: "7px 9px", fontSize: 13, color: C.ink, outline: "none", fontFamily: "inherit" };
+const inp = { background: "#0a1018", border: `1px solid ${C.line}`, borderRadius: 5, padding: "7px 9px", fontSize: 13, color: C.ink, outline: "none", fontFamily: "inherit", boxSizing: "border-box" };
 const card = { background: C.bg, border: `1px solid ${C.line}`, borderRadius: 12, padding: 14, marginBottom: 14 };
 const th = { textAlign: "left", color: C.sub, fontSize: 11, padding: "6px 6px", borderBottom: `1px solid ${C.line}`, whiteSpace: "nowrap" };
 const td = { padding: "7px 6px", borderBottom: `1px solid ${C.line}`, fontSize: 13, color: C.ink, whiteSpace: "nowrap" };
@@ -21,6 +22,34 @@ function Modal({ children, onClose }) {
       </div>
     </div>
   );
+}
+// 削除の確認（OK のときだけ消す）
+function ConfirmDelete({ rec, onCancel, onOk }) {
+  return (
+    <Modal onClose={onCancel}>
+      <div style={{ fontSize: 15, fontWeight: 800, marginBottom: 10 }}>削除の確認</div>
+      <div style={{ fontSize: 14, marginBottom: 16 }}>{recLabel(rec)} の記録を削除しますか？</div>
+      <div style={{ display: "flex", gap: 8 }}>
+        <button onClick={onCancel} style={{ ...btn, flex: 1, background: "transparent", color: C.sub, border: `1px solid ${C.line}` }}>やめる</button>
+        <button onClick={onOk} style={{ ...btn, flex: 1, background: C.ng, color: "#fff" }}>削除する</button>
+      </div>
+    </Modal>
+  );
+}
+const MANUAL_REQUIRED_MSG = "内容と理由を書いてください";
+// 手入力の記録の「内容・理由」（管理者の明細に出す）
+const ManualInfo = ({ r }) => (r.manual && (r.content || r.reason)) ? (
+  <div style={{ fontSize: 11, color: C.warn, whiteSpace: "normal", lineHeight: 1.5, marginTop: 2 }}>
+    <div>内容：{r.content || <span style={{ color: C.ng }}>（未記入）</span>}</div>
+    <div>理由：{r.reason || <span style={{ color: C.ng }}>（未記入）</span>}</div>
+  </div>
+) : null;
+const OverlapBadge = () => <span style={{ color: C.ng, fontSize: 10, fontWeight: 700, marginLeft: 4 }}>⚠ 時間かぶり</span>;
+// その月の記録に「時間かぶり」の印を付けるため、前後の月も読む（夜勤の月またぎ）
+function useOverlapIds(month, records) {
+  const prev = useAttendanceMonth(shiftYm(month, -1));
+  const next = useAttendanceMonth(shiftYm(month, 1));
+  return useMemo(() => overlapIds([...prev.records, ...records, ...next.records]), [prev.records, records, next.records]);
 }
 const dayLabel = iso => { const [y, m, d] = iso.split("-").map(Number); return `${m}/${d}（${WD[new Date(y, m - 1, d).getDay()]}）`; };
 
@@ -45,17 +74,28 @@ export function AttendanceDayChip({ records, worker, date, style }) {
 function EditModal({ rec, workers, isAdmin, defaultWorker, onClose, onDone, onError }) {
   const isNew = !rec;
   const [f, setF] = useState(() => rec
-    ? { worker: rec.worker, date: rec.date, inAt: rec.inAt, outAt: rec.outAt || "", breakMin: rec.breakMin || 0, note: rec.note || "" }
-    : { worker: defaultWorker, date: isoDate(), inAt: "08:00", outAt: "17:00", breakMin: 60, note: "" });
+    ? { worker: rec.worker, date: rec.date, inAt: rec.inAt, outAt: rec.outAt || "", breakMin: rec.breakMin || 0, note: rec.note || "", content: rec.content || "", reason: rec.reason || "" }
+    : { worker: defaultWorker, date: isoDate(), inAt: "08:00", outAt: "17:00", breakMin: 60, note: "", content: "", reason: "" });
   const set = (k, v) => setF(p => ({ ...p, [k]: v }));
+  const [busy, setBusy] = useState(false);
   const save = async () => {
     if (!f.date || !f.inAt) return onError(new Error("日付と出勤時刻は必須です"));
+    // 作業員が自分で直せるのは今日から7日前までの日付だけ（管理者はいつでも）
+    if (!isAdmin && !canWorkerEdit(f.date)) return onError(new Error(WORKER_LOCK_MSG));
+    // 手入力（追加・修正）は、管理者も作業員も「内容」と「理由」が必須
+    if (!f.content.trim() || !f.reason.trim()) return onError(new Error(MANUAL_REQUIRED_MSG));
+    setBusy(true);
     try {
       const now = new Date().toISOString();
       const base = rec || { id: newId(), inGeo: null, outGeo: null, deletedAt: null, createdAt: now };
-      await saveRecordAndSync({ ...base, worker: f.worker, date: f.date, inAt: f.inAt, outAt: f.outAt || null, breakMin: +f.breakMin || 0, note: f.note, manual: true, updatedAt: now });
+      const next = { ...base, worker: f.worker, date: f.date, inAt: f.inAt, outAt: f.outAt || null, breakMin: +f.breakMin || 0, note: f.note, content: f.content.trim(), reason: f.reason.trim(), manual: true, updatedAt: now };
+      // 同じ人のほかの記録と1分でも重なったら保存しない（前の月・次の月も見る）
+      const hit = await checkOverlap(next);
+      if (hit) { onError(new Error(overlapMessage(hit))); setBusy(false); return; }
+      await saveRecordAndSync(next);
       onDone("保存しました");
     } catch (e) { onError(e); }
+    setBusy(false);
   };
   const lab = { display: "block", fontSize: 11, color: C.sub, marginTop: 10, marginBottom: 3 };
   return (
@@ -64,17 +104,23 @@ function EditModal({ rec, workers, isAdmin, defaultWorker, onClose, onDone, onEr
       <label style={lab}>作業員</label>
       <select value={f.worker} disabled={!isAdmin || !isNew} onChange={e => set("worker", e.target.value)} style={{ ...inp, width: "100%" }}>{workers.map(w => <option key={w}>{w}</option>)}</select>
       <label style={lab}>日付{!isNew && "（変更不可）"}</label>
-      <input type="date" value={f.date} disabled={!isNew} onChange={e => set("date", e.target.value)} style={{ ...inp, width: "100%" }} />
+      <input type="date" value={f.date} disabled={!isNew} min={isAdmin ? undefined : workerEditFrom()} max={isAdmin ? undefined : isoDate()} onChange={e => set("date", e.target.value)} style={{ ...inp, width: "100%" }} />
+      {!isAdmin && isNew && <div style={{ color: C.sub, fontSize: 11, marginTop: 3 }}>自分で追加できるのは今日から7日前までです</div>}
       <label style={lab}>出勤</label>
       <input type="time" value={f.inAt} onChange={e => set("inAt", e.target.value)} style={{ ...inp, width: "100%" }} />
       <label style={lab}>退勤（勤務中なら空）</label>
       <input type="time" value={f.outAt} onChange={e => set("outAt", e.target.value)} style={{ ...inp, width: "100%" }} />
       <label style={lab}>休憩（分）</label>
       <input type="number" min="0" step="5" value={f.breakMin} onChange={e => set("breakMin", e.target.value)} style={{ ...inp, width: "100%" }} />
+      <label style={lab}>内容（必須）：何の作業・どこの現場か</label>
+      <input type="text" value={f.content} onChange={e => set("content", e.target.value)} placeholder="例：〇〇ビル 防火設備点検" style={{ ...inp, width: "100%", ...(f.content.trim() ? {} : { border: `1px solid ${C.ng}` }) }} />
+      <label style={lab}>理由（必須）：なぜ手入力したか</label>
+      <input type="text" value={f.reason} onChange={e => set("reason", e.target.value)} list="att-reasons" placeholder="例：打刻忘れ／電波がなかった" style={{ ...inp, width: "100%", ...(f.reason.trim() ? {} : { border: `1px solid ${C.ng}` }) }} />
+      <datalist id="att-reasons"><option value="打刻忘れ" /><option value="電波がなかった" /><option value="端末の電池切れ" /><option value="時刻の間違いを修正" /></datalist>
       <label style={lab}>メモ（任意）</label>
       <input type="text" value={f.note} onChange={e => set("note", e.target.value)} style={{ ...inp, width: "100%" }} />
       <div style={{ display: "flex", gap: 8, marginTop: 14 }}>
-        <button onClick={save} style={{ ...btn, background: C.pri, color: "#080e14" }}>保存</button>
+        <button onClick={save} disabled={busy} style={{ ...btn, background: C.pri, color: "#080e14", opacity: busy ? 0.5 : 1 }}>{busy ? "確認中…" : "保存"}</button>
         <button onClick={onClose} style={{ ...btn, background: "transparent", color: C.sub, border: `1px solid ${C.line}` }}>キャンセル</button>
       </div>
     </Modal>
@@ -101,7 +147,12 @@ export function AttendanceWorkerTab({ userName, att, onMsg }) {
   const done = m => { setEditing(undefined); onMsg?.(m); };
   const fail = e => onMsg?.("⚠ " + (e.message || e));
 
-  const delRec = r => run(async () => { await saveRecordAndSync({ ...r, deletedAt: new Date().toISOString(), updatedAt: new Date().toISOString() }); onMsg?.("ゴミ箱へ移動しました"); });
+  const [delAsk, setDelAsk] = useState(null); // 削除の確認中の記録
+  const delRec = r => run(async () => {
+    if (!canWorkerEdit(r.date)) throw new Error(WORKER_LOCK_MSG);
+    await saveRecordAndSync({ ...r, deletedAt: new Date().toISOString(), updatedAt: new Date().toISOString() }); onMsg?.("ゴミ箱へ移動しました");
+  });
+  const ovIds = useOverlapIds(month, hist.records);
 
   return (
     <div style={{ padding: 16, maxWidth: 640, margin: "0 auto", fontFamily: "'Noto Sans JP',sans-serif", color: C.ink }}>
@@ -197,12 +248,14 @@ export function AttendanceWorkerTab({ userName, att, onMsg }) {
               {mineMonth.map(r => (
                 <tr key={r.id}>
                   <td style={td}>{dayLabel(r.date)}</td>
-                  <td style={td}>{r.inAt}〜{r.outAt || "勤務中"}{r.manual && <span style={{ color: C.warn, fontSize: 10 }}> 手入力</span>}{r.inGeo && " 📍"}</td>
+                  <td style={td}>{r.inAt}〜{r.outAt || "勤務中"}{r.manual && <span style={{ color: C.warn, fontSize: 10 }}> 手入力</span>}{r.inGeo && " 📍"}{ovIds.has(r.id) && <OverlapBadge />}</td>
                   <td style={{ ...td, ...num }}>{r.outAt ? fmtHM(calc(r).work) : ""}</td>
                   <td style={{ ...td, color: C.sub }}>{r.note}</td>
                   <td style={td}>
-                    <button onClick={() => setEditing(r)} style={{ ...btn, padding: "4px 8px", background: "transparent", color: C.sub, border: `1px solid ${C.line}` }}>✏️</button>{" "}
-                    <button onClick={() => delRec(r)} style={{ ...btn, padding: "4px 8px", background: "transparent", color: C.ng, border: `1px solid ${C.line}` }}>🗑</button>
+                    {canWorkerEdit(r.date) ? <>
+                      <button onClick={() => setEditing(r)} style={{ ...btn, padding: "4px 8px", background: "transparent", color: C.sub, border: `1px solid ${C.line}` }}>✏️</button>{" "}
+                      <button onClick={() => setDelAsk(r)} style={{ ...btn, padding: "4px 8px", background: "transparent", color: C.ng, border: `1px solid ${C.line}` }}>🗑</button>
+                    </> : <span style={{ color: C.sub, fontSize: 10, whiteSpace: "normal", display: "inline-block", maxWidth: 150, lineHeight: 1.4 }}>🔒 {WORKER_LOCK_MSG}</span>}
                   </td>
                 </tr>
               ))}
@@ -213,6 +266,7 @@ export function AttendanceWorkerTab({ userName, att, onMsg }) {
       </div>
 
       {editing !== undefined && <EditModal rec={editing} workers={[userName]} isAdmin={false} defaultWorker={userName} onClose={() => setEditing(undefined)} onDone={done} onError={fail} />}
+      {delAsk && <ConfirmDelete rec={delAsk} onCancel={() => setDelAsk(null)} onOk={() => { const r = delAsk; setDelAsk(null); delRec(r); }} />}
     </div>
   );
 }
@@ -224,11 +278,16 @@ export function AttendanceAdminTab({ workers, onMsg }) {
   const [editing, setEditing] = useState(undefined);
   const st = useAttendanceMonth(month);
   const [copy, setCopy] = useState(null);
+  const [newestFirst, setNewestFirst] = useState(true); // 明細の並び（最初は新しい順）
+  const [delAsk, setDelAsk] = useState(null);
 
   const all = st.records;
   const live = all.filter(isLive);
   const trash = all.filter(isInTrash);
+  // sorted は古い順（CSV は今までどおり古い順）。画面の明細は shown（並びを切り替えられる）
   const sorted = live.filter(r => who === "全員" || r.worker === who).sort((a, b) => a.date.localeCompare(b.date) || a.inAt.localeCompare(b.inAt));
+  const shown = newestFirst ? [...sorted].reverse() : sorted;
+  const ovIds = useOverlapIds(month, st.records);
   const summary = workers.map(w => {
     const rs = live.filter(r => r.worker === w);
     const t = rs.reduce((a, r) => { const c = calc(r); a.work += c.work; a.ot += c.ot; a.night += c.night; return a; }, { work: 0, ot: 0, night: 0 });
@@ -237,7 +296,15 @@ export function AttendanceAdminTab({ workers, onMsg }) {
   const done = m => { setEditing(undefined); onMsg?.(m); };
   const fail = e => onMsg?.("⚠ " + (e.message || e));
   const del = async r => { try { await saveRecordAndSync({ ...r, deletedAt: new Date().toISOString(), updatedAt: new Date().toISOString() }); onMsg?.("ゴミ箱へ移動しました"); } catch (e) { fail(e); } };
-  const restore = async r => { try { await saveRecordAndSync({ ...r, deletedAt: null, updatedAt: new Date().toISOString() }); onMsg?.("戻しました"); } catch (e) { fail(e); } };
+  const restore = async r => {
+    try {
+      const next = { ...r, deletedAt: null, updatedAt: new Date().toISOString() };
+      // 戻すと時間がかぶる記録は戻さない（前の月・次の月も見る）
+      const hit = await checkOverlap(next);
+      if (hit) { fail(new Error(overlapMessage(hit, "戻せません"))); return; }
+      await saveRecordAndSync(next); onMsg?.("戻しました");
+    } catch (e) { fail(e); }
+  };
 
   const showText = (title, text) => {
     try { navigator.clipboard.writeText(text).then(() => onMsg?.(title + "をコピーしました"), () => setCopy({ title, text })); } catch { setCopy({ title, text }); }
@@ -285,22 +352,23 @@ export function AttendanceAdminTab({ workers, onMsg }) {
       <div style={{ ...card, overflowX: "auto" }}>
         <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8 }}>
           <div style={{ fontWeight: 800, flex: 1 }}>明細</div>
+          <button onClick={() => setNewestFirst(v => !v)} style={{ ...btn, padding: "6px 10px", background: "transparent", color: C.pri, border: `1px solid ${C.line}` }}>{newestFirst ? "新しい順 ⇅" : "古い順 ⇅"}</button>
           <select value={who} onChange={e => setWho(e.target.value)} style={inp}><option>全員</option>{workers.map(w => <option key={w}>{w}</option>)}</select>
         </div>
         <table style={{ width: "100%", borderCollapse: "collapse" }}>
           <thead><tr><th style={th}>日</th><th style={th}>名前</th><th style={th}>出退勤</th><th style={{ ...th, ...num }}>実働</th><th style={{ ...th, ...num }}>残業</th><th style={{ ...th, ...num }}>深夜</th><th style={th}>メモ</th><th style={th}></th></tr></thead>
           <tbody>
-            {sorted.map(r => { const c = calc(r); return (
+            {shown.map(r => { const c = calc(r); return (
               <tr key={r.id}>
                 <td style={td}>{dayLabel(r.date)}</td><td style={td}>{r.worker}</td>
-                <td style={td}>{r.inAt}〜{r.outAt || "勤務中"}{r.manual && <span style={{ color: C.warn, fontSize: 10 }}> 手入力</span>}{r.inGeo && " 📍"}</td>
+                <td style={td}>{r.inAt}〜{r.outAt || "勤務中"}{r.manual && <span style={{ color: C.warn, fontSize: 10 }}> 手入力</span>}{r.inGeo && " 📍"}{ovIds.has(r.id) && <OverlapBadge />}</td>
                 <td style={{ ...td, ...num }}>{c.open ? "" : fmtHM(c.work)}</td>
                 <td style={{ ...td, ...num, color: C.warn }}>{c.ot ? fmtHM(c.ot) : ""}</td>
                 <td style={{ ...td, ...num, color: C.night }}>{c.night ? fmtHM(c.night) : ""}</td>
-                <td style={{ ...td, color: C.sub }}>{r.note}</td>
+                <td style={{ ...td, color: C.sub, whiteSpace: "normal", minWidth: 140 }}>{r.note}<ManualInfo r={r} /></td>
                 <td style={td}>
                   <button onClick={() => setEditing(r)} style={{ ...btn, padding: "4px 8px", background: "transparent", color: C.sub, border: `1px solid ${C.line}` }}>✏️</button>{" "}
-                  <button onClick={() => del(r)} style={{ ...btn, padding: "4px 8px", background: "transparent", color: C.ng, border: `1px solid ${C.line}` }}>🗑</button>
+                  <button onClick={() => setDelAsk(r)} style={{ ...btn, padding: "4px 8px", background: "transparent", color: C.ng, border: `1px solid ${C.line}` }}>🗑</button>
                 </td>
               </tr>
             ); })}
@@ -322,6 +390,7 @@ export function AttendanceAdminTab({ workers, onMsg }) {
       )}
 
       {editing !== undefined && <EditModal rec={editing} workers={workers} isAdmin defaultWorker={workers[0]} onClose={() => setEditing(undefined)} onDone={done} onError={fail} />}
+      {delAsk && <ConfirmDelete rec={delAsk} onCancel={() => setDelAsk(null)} onOk={() => { const r = delAsk; setDelAsk(null); del(r); }} />}
       {copy && (
         <Modal onClose={() => setCopy(null)}>
           <div style={{ fontWeight: 800, marginBottom: 8 }}>{copy.title}（選択してコピー）</div>

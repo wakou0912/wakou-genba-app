@@ -4,13 +4,14 @@ import { doc, getDoc, setDoc, getDocs, collection } from "firebase/firestore";
 
 const CLAUDE_API_KEY = import.meta.env.VITE_CLAUDE_API_KEY || "";
 
+// memoRequired … true にしたカテゴリは、報告事項が空だと一時保存・提出できない（2026-12-27 に決定：その他駐車場・工具代・倉庫代・その他）
 const CATEGORIES = [
-  { name: "ガソリン代",   icon: "⛽" },
-  { name: "三和駐車場",   icon: "🅿️" },
-  { name: "その他駐車場", icon: "🚗" },
-  { name: "工具代",       icon: "🔧" },
-  { name: "倉庫代",       icon: "🏭" },
-  { name: "その他",       icon: "📋" },
+  { name: "ガソリン代",   icon: "⛽", memoRequired: false },
+  { name: "三和駐車場",   icon: "🅿️", memoRequired: false },
+  { name: "その他駐車場", icon: "🚗", memoRequired: true },
+  { name: "工具代",       icon: "🔧", memoRequired: true },
+  { name: "倉庫代",       icon: "🏭", memoRequired: true },
+  { name: "その他",       icon: "📋", memoRequired: true },
 ];
 const CAT_COLORS = { "ガソリン代":"#FB8C00","三和駐車場":"#1E88E5","その他駐車場":"#3949AB","工具代":"#43A047","倉庫代":"#AD1457","その他":"#8E24AA" };
 const STAFF_COLORS = ["#1A3A5C","#4A90D9","#66BB6A","#FFA726","#AB47BC","#EF5350","#26A69A","#8D6E63"];
@@ -25,6 +26,34 @@ const ORANGE = "#E65100";
 const RED = "#E53935";
 
 function catIcon(name) { const c = CATEGORIES.find(c => c.name === name); return c ? c.icon : "📋"; }
+const isMemoRequired = name => !!(CATEGORIES.find(c => c.name === name) || {}).memoRequired;
+const MEMO_REQUIRED_MSG = "このカテゴリは報告事項を書いてください";
+// 報告事項の必須は、この日時（日本時間 2026/12/27 0:00）以降に入れたレシートだけ。前からあるレシートは空でも止めない
+const MEMO_REQUIRED_FROM = Date.parse("2026-12-27T00:00:00+09:00");
+// レシートを入れた日時（ミリ秒）。addedAt があればそれ、なければ id（Date.now() で付けている）から。どちらも分からなければ null＝前からあるレシート扱い
+function receiptAddedAt(r) {
+  if (typeof r?.addedAt === "number") return r.addedAt;
+  if (typeof r?.id === "number" && r.id > 1e12) return r.id;
+  return null;
+}
+// AI 読み取り中・失敗のときに一時的に入る文字は、報告事項を書いたことにしない
+const isMemoEmpty = memo => { const t = String(memo || "").trim(); return !t || t === "読み取り中..." || t.startsWith("⚠️読"); };
+// このレシートは報告事項が必須か（必須カテゴリ かつ 2026/12/27 以降に入れたもの）
+const needsMemo = (category, r) => isMemoRequired(category) && (receiptAddedAt(r) ?? 0) >= MEMO_REQUIRED_FROM;
+// 報告事項が必須なのに空のレシートを1件返す（なければ null）
+function findMissingMemo(cards) {
+  for (const c of cards || []) {
+    const r = (c.receipts || []).find(r => needsMemo(c.category, r) && isMemoEmpty(r.memo));
+    if (r) return { card: c, receipt: r };
+  }
+  return null;
+}
+// 削除の確認に出す「12月5日 ガソリン代 ¥3,000」
+function receiptLabel(category, r) {
+  const p = String(r?.date || "").split("-").map(Number);
+  const d = p.length === 3 && p.every(x => !isNaN(x)) ? `${p[1]}月${p[2]}日` : "日付未入力";
+  return `${d} ${category} ¥${(parseInt(r?.amount) || 0).toLocaleString()}`;
+}
 function currentYM() { const n = new Date(); return `${n.getFullYear()}-${String(n.getMonth()+1).padStart(2,"0")}`; }
 function ymBounds(ym) {
   if(!ym) return null;
@@ -232,16 +261,18 @@ function UnlockModal({show,target,onClose,onConfirm}) {
 }
 
 // ─── Toast ───
+// ⚠️ で始まるお知らせ（報告事項の必須・保存エラーなど）は赤い警告の色にする
 function Toast({msg}) {
+  const warn=String(msg||"").startsWith("⚠️");
   return (
-    <div style={{position:"fixed",bottom:80,left:"50%",transform:"translateX(-50%)",background:"#2E7D32",color:"white",padding:"10px 20px",borderRadius:20,fontSize:14,fontWeight:600,pointerEvents:"none",whiteSpace:"nowrap",zIndex:200,opacity:msg?1:0,transition:"opacity 0.3s"}}>
+    <div style={{position:"fixed",bottom:80,left:"50%",transform:"translateX(-50%)",background:warn?RED:"#2E7D32",color:"white",padding:"10px 20px",borderRadius:20,fontSize:14,fontWeight:600,pointerEvents:"none",whiteSpace:"nowrap",zIndex:200,opacity:msg?1:0,transition:"opacity 0.3s"}}>
       {msg||"　"}
     </div>
   );
 }
 
 // ─── ReceiptRow ───
-function ReceiptRow({receipt,locked,ym,onUpdate,onDelete,onPhotoPreview}) {
+function ReceiptRow({receipt,locked,ym,memoRequired,onUpdate,onDelete,onPhotoPreview}) {
   const prevAmtRef = useRef(null);
   const [pending, setPending] = useState(null); // {oldNum,newNum}
   const bounds = ymBounds(ym);
@@ -265,7 +296,7 @@ function ReceiptRow({receipt,locked,ym,onUpdate,onDelete,onPhotoPreview}) {
       <AmountModal show={!!pending} msg={pending?`¥${pending.oldNum.toLocaleString()} → ¥${pending.newNum.toLocaleString()} に変更します。よろしいですか？`:""} onClose={cancelAmt} onConfirm={confirmAmt}/>
       <div style={{display:"grid",gridTemplateColumns:"110px 1fr 90px 28px",gap:6,alignItems:"center",padding:"5px 14px",borderTop:"1px solid #F0F3F8"}}>
         <input type="date" value={receipt.date||""} onChange={e=>onUpdate("date",e.target.value)} disabled={locked} style={locked?inpDis:{...inp,...(outOfMonth?{borderColor:RED,color:RED}:{})}}/>
-        <input type="text" value={receipt.memo||""} onChange={e=>onUpdate("memo",e.target.value)} disabled={locked} placeholder="報告事項" style={locked?inpDis:inp}/>
+        <input type="text" value={receipt.memo||""} onChange={e=>onUpdate("memo",e.target.value)} disabled={locked} placeholder={memoRequired?"報告事項（必須）":"報告事項"} style={locked?inpDis:{...inp,...(memoRequired&&isMemoEmpty(receipt.memo)?{borderColor:RED}:{})}}/>
         <input type="number" value={receipt.amount||""} onChange={e=>onUpdate("amount",parseInt(e.target.value)||0)} onFocus={handleFocus} onBlur={handleBlur} disabled={locked} placeholder="0" min="0" step="10" style={{...(locked?inpDis:inp),textAlign:"right"}}/>
         {locked?<span/>:<button onClick={onDelete} style={{background:"none",border:"none",color:SUB,fontSize:15,cursor:"pointer",padding:2,borderRadius:4,lineHeight:1,textAlign:"center",fontFamily:"inherit"}}>✕</button>}
       </div>
@@ -309,7 +340,7 @@ function KeihiCard({card,locked,index,ym,onUpdateR,onDeleteR,onAddR,onDeleteCard
       </div>
       {sorted.map(r=>(
         <div key={r.id}>
-          <ReceiptRow receipt={r} locked={locked} ym={ym}
+          <ReceiptRow receipt={r} locked={locked} ym={ym} memoRequired={needsMemo(card.category, r)}
             onUpdate={(k,v)=>onUpdateR(card.id,r.id,k,v)}
             onDelete={()=>onDeleteR(card.id,r.id)}
             onPhotoPreview={onPhotoPreview}
@@ -361,8 +392,15 @@ function WorkerKeihi({userName}) {
   }
   function incAi(){const u=JSON.parse(localStorage.getItem("wakou_ai_usage")||"{}");u[ym]=(u[ym]||0)+1;localStorage.setItem("wakou_ai_usage",JSON.stringify(u));setAiCount(u[ym]);}
 
+  // 報告事項が必須のカテゴリで空のものがあれば、保存・提出しない
+  function memoOk(){
+    const miss=findMissingMemo(cards);
+    if(miss){showToast(`⚠️ ${miss.card.category}：${MEMO_REQUIRED_MSG}`);return false;}
+    return true;
+  }
   async function handleSave(){
     if(status==="submitted")return;
+    if(!memoOk())return;
     setSaving(true);
     try{await fsSave(ym,userName,cards);showToast("一時保存しました ✓");}
     catch(e){showToast("⚠️ 保存エラー: "+e.message);}
@@ -370,20 +408,24 @@ function WorkerKeihi({userName}) {
   }
   async function handleSubmit(){
     setConfirmModal(false);
+    if(!memoOk())return;
     try{await fsSubmit(ym,userName,cards);setStatus("submitted");showToast("提出しました ✓");}
     catch(e){showToast("⚠️ 提出エラー: "+e.message);}
   }
 
   function addCard(cat){
     const date=ym?`${ym}-01`:"";
-    setCards(p=>[...p,{id:Date.now(),category:cat,receipts:[{id:Date.now()+1,date,memo:"",amount:0,needsCheck:false,photoDataUrl:null}]}]);
+    setCards(p=>[...p,{id:Date.now(),category:cat,receipts:[{id:Date.now()+1,addedAt:Date.now(),date,memo:"",amount:0,needsCheck:false,photoDataUrl:null}]}]);
   }
   function deleteCard(cardId){
     const card=cards.find(c=>c.id===cardId);
-    setDeleteModal({msg:`${catIcon(card?.category)} ${card?.category} のレシートをすべて削除しますか？`,onConfirm:()=>{setCards(p=>p.filter(c=>c.id!==cardId));setDeleteModal(null);}});
+    const n=(card?.receipts||[]).length;
+    setDeleteModal({msg:`${catIcon(card?.category)} ${card?.category} のレシートをすべて（${n}件・¥${cardSubtotal(card||{}).toLocaleString()}）削除しますか？`,onConfirm:()=>{setCards(p=>p.filter(c=>c.id!==cardId));setDeleteModal(null);}});
   }
   function deleteReceipt(cardId,rid){
-    setDeleteModal({msg:"このレシートを削除しますか？",onConfirm:()=>{
+    const card=cards.find(c=>c.id===cardId);
+    const rec=(card?.receipts||[]).find(r=>r.id===rid);
+    setDeleteModal({msg:`${receiptLabel(card?.category,rec)} の経費を削除しますか？`,onConfirm:()=>{
       setCards(p=>p.map(card=>{
         if(card.id!==cardId)return card;
         if((card.receipts||[]).length<=1)return null;
@@ -394,7 +436,7 @@ function WorkerKeihi({userName}) {
   }
   function addReceipt(cardId){
     const date=ym?`${ym}-01`:"";
-    setCards(p=>p.map(c=>c.id!==cardId?c:{...c,receipts:[...c.receipts,{id:Date.now(),date,memo:"",amount:0,needsCheck:false,photoDataUrl:null}]}));
+    setCards(p=>p.map(c=>c.id!==cardId?c:{...c,receipts:[...c.receipts,{id:Date.now(),addedAt:Date.now(),date,memo:"",amount:0,needsCheck:false,photoDataUrl:null}]}));
   }
   function updateReceipt(cardId,rid,key,val){
     setCards(p=>p.map(c=>c.id!==cardId?c:{...c,receipts:c.receipts.map(r=>r.id!==rid?r:{...r,[key]:val,needsCheck:key==="date"?false:r.needsCheck})}));
@@ -419,7 +461,7 @@ function WorkerKeihi({userName}) {
       const rid=Date.now()+Math.random();
       const base64=await fileToBase64(file);
       const photoDataUrl=`data:${file.type};base64,${base64}`;
-      setCards(p=>p.map(c=>c.id!==cardId?c:{...c,receipts:[...c.receipts,{id:rid,date:ym?`${ym}-01`:"",memo:"読み取り中...",amount:0,needsCheck:true,photoDataUrl}]}));
+      setCards(p=>p.map(c=>c.id!==cardId?c:{...c,receipts:[...c.receipts,{id:rid,addedAt:Date.now(),date:ym?`${ym}-01`:"",memo:"読み取り中...",amount:0,needsCheck:true,photoDataUrl}]}));
       placeholders.push({rid,base64,mediaType:file.type,photoDataUrl});
     }
     let found=0;
@@ -431,7 +473,7 @@ function WorkerKeihi({userName}) {
           setCards(p=>p.map(c=>c.id!==cardId?c:{...c,receipts:c.receipts.map(r=>r.id===ph.rid?{...r,memo:"⚠️読み取れませんでした（手入力して）"}:r)}));
           continue;
         }
-        const newRows=results.map((res,idx)=>({id:idx===0?ph.rid:Date.now()+Math.random()+idx,date:res.date||(ym?`${ym}-01`:""),memo:"",amount:res.amount||0,needsCheck:true,photoDataUrl:ph.photoDataUrl}));
+        const newRows=results.map((res,idx)=>({id:idx===0?ph.rid:Date.now()+Math.random()+idx,addedAt:Date.now(),date:res.date||(ym?`${ym}-01`:""),memo:"",amount:res.amount||0,needsCheck:true,photoDataUrl:ph.photoDataUrl}));
         setCards(p=>p.map(c=>{
           if(c.id!==cardId)return c;
           const idx=c.receipts.findIndex(r=>r.id===ph.rid);
@@ -499,7 +541,7 @@ function WorkerKeihi({userName}) {
         <button onClick={handleSave} disabled={saving||submitted} style={{flex:1,background:"#E8EFF7",color:NAVY,border:"none",borderRadius:8,padding:12,fontSize:14,fontWeight:700,cursor:(saving||submitted)?"default":"pointer",opacity:submitted?.5:1,fontFamily:"inherit"}}>
           {saving?"保存中...":"一時保存"}
         </button>
-        <button onClick={()=>setConfirmModal(true)} disabled={submitted} style={{flex:2,background:submitted?"#B0B8C8":NAVY,color:"white",border:"none",borderRadius:8,padding:12,fontSize:15,fontWeight:700,cursor:submitted?"default":"pointer",fontFamily:"inherit"}}>
+        <button onClick={()=>{if(memoOk())setConfirmModal(true);}} disabled={submitted} style={{flex:2,background:submitted?"#B0B8C8":NAVY,color:"white",border:"none",borderRadius:8,padding:12,fontSize:15,fontWeight:700,cursor:submitted?"default":"pointer",fontFamily:"inherit"}}>
           {submitted?"提出済み ✓":"提出する →"}
         </button>
       </div>
@@ -649,7 +691,7 @@ function CrossTab({allSubs,centerYM}) {
 }
 
 // ─── SubmissionCard（管理者用）───
-function SubmissionCard({entry,onUnlock,onTogglePaid}) {
+function SubmissionCard({entry,newestFirst,onUnlock,onTogglePaid}) {
   const [open,setOpen]=useState(false);
   const total=(entry.cards||[]).reduce((s,c)=>s+cardSubtotal(c),0);
   const at=entry.submittedAt?new Date(entry.submittedAt):null;
@@ -684,7 +726,7 @@ function SubmissionCard({entry,onUnlock,onTogglePaid}) {
                   <div style={{display:"flex",justifyContent:"space-between",fontSize:13,fontWeight:700,color:NAVY,padding:"4px 0",borderBottom:"1.5px solid #E8EFF7",marginBottom:4}}>
                     <span>{catIcon(card.category)} {card.category}</span><span>¥{sub.toLocaleString()}</span>
                   </div>
-                  {(card.receipts||[]).map(r=>(
+                  {(newestFirst?[...sortByDate(card.receipts||[])].reverse():sortByDate(card.receipts||[])).map(r=>(
                     <div key={r.id}>
                       <div style={{display:"grid",gridTemplateColumns:"90px 1fr 80px",gap:8,fontSize:12,color:"#555",padding:"4px",alignItems:"center"}}>
                         <span style={{color:"#888"}}>{r.date||"(日付未入力)"}</span>
@@ -727,6 +769,7 @@ function AdminKeihi() {
   const [toast, setToast]=useState("");
   const [memo, setMemo]=useState("");
   const [memoStatus, setMemoStatus]=useState("");
+  const [newestFirst, setNewestFirst]=useState(true); // 提出一覧の並び（最初は新しい順）
   const memoTimer=useRef(null);
 
   useEffect(()=>{loadEntries();},[ym]);
@@ -794,6 +837,7 @@ function AdminKeihi() {
             <div style={{background:"white",borderRadius:10,padding:"14px 16px",marginBottom:14,display:"flex",alignItems:"center",gap:10,boxShadow:"0 1px 4px rgba(0,0,0,0.08)"}}>
               <label style={{fontSize:13,color:MUTED,whiteSpace:"nowrap"}}>対象月</label>
               <input type="month" value={ym} onChange={e=>setYm(e.target.value)} style={{border:`1.5px solid ${BORDER}`,borderRadius:6,padding:"6px 10px",fontSize:15,color:"#1A1A2E",background:"#F8FAFC",flex:1,outline:"none",fontFamily:"inherit"}}/>
+              <button onClick={()=>setNewestFirst(v=>!v)} style={{border:`1.5px solid ${BORDER}`,borderRadius:6,padding:"7px 10px",fontSize:12,fontWeight:700,color:NAVY,background:"white",cursor:"pointer",whiteSpace:"nowrap",fontFamily:"inherit"}}>{newestFirst?"新しい順 ⇅":"古い順 ⇅"}</button>
             </div>
             {subEntries.length>0&&(
               <div style={{background:NAVY,color:"white",borderRadius:10,padding:"14px 18px",marginBottom:14,display:"flex",justifyContent:"space-between",alignItems:"center",boxShadow:"0 2px 8px rgba(26,58,92,0.2)"}}>
@@ -809,9 +853,9 @@ function AdminKeihi() {
               </div>
             )}
             {!loading&&Object.entries(entries)
-              .sort((a,b)=>(a[1].submittedAt||"").localeCompare(b[1].submittedAt||""))
+              .sort((a,b)=>{ const x=(a[1].submittedAt||""), y=(b[1].submittedAt||""); return newestFirst?y.localeCompare(x):x.localeCompare(y); })
               .map(([uname,entry])=>(
-                <SubmissionCard key={uname} entry={entry}
+                <SubmissionCard key={uname} entry={entry} newestFirst={newestFirst}
                   onUnlock={()=>setUnlockTarget({ym,userName:uname,label:`${ym.replace("-","年")}月分 / ${uname}`})}
                   onTogglePaid={()=>handleTogglePaid(uname,entry)}
                 />

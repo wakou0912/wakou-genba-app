@@ -82,3 +82,12 @@
 - 計算は `payrollCalc/bonus.js`（純関数）。源泉所得税は令和8年分の算出率表。前月給与なし／10倍超は月額表の特例（tax.js の `calcWithholdingTax`）で自動計算。令和9年分の算出率表は公表後に `BONUS_TAX_TABLES` に足す。
 - 削除はゴミ箱（`deletedAt`）。30日を過ぎると表示しないだけで、自動では消さない。
 - 「会社の総額」は保存済みの賞与から表示時に計算（`calcEmployerCost`）。雇用保険の事業主負担・子ども子育て拠出金・労災は料率タブで変更可。
+
+## 日報の保存先（2026-12 から月ごと・1件1ドキュメント）
+
+- 日報は `reports/{yyyy-mm}/rows/{id}`（日付のないものは `reports/_nodate/rows/{id}`）。`db/main` は設定だけで、日報（rows）は置かない（ルールでも rows を書けない）。データ層は `src/reportsData.js`。
+- 開いたときに読むのは今月と先月だけ。作業員は `where worker == 自分` で自分の日報だけ読む。管理者は月を選ぶとその月を読み足す。**バックアップの書き出しは必ず全部の月を読んでから**（`readAllReports`）。
+- 書くときは変えた日報だけ（`putRows` / `addRows` / `deleteRows` / `patchRows` / `reorderRows`）。`db/main` は変えた項目だけ `updateDoc`（`lsSave` → `saveSettings`）。`setDoc` で丸ごと上書きしない。
+- 日報ロック：請求ステータスが「請求書」の日報は、作業員は編集・削除できない（画面とルールの両方）。戻せるのは管理者だけ。
+- 移しかえスクリプトは `scripts/migrate-reports/`、今夜の手順と戻し方は `docs/tonight-plan.md`。保存の形を変えたら `APP_VERSION`（UpdateGate.jsx）を上げて、`attendance/_app` の `requiredVersion` を同じ数にする。
+- ルールを変えたら、エミュレーターで試す（Java 25 以上と firebase-tools が要る。本番には反映しない）。

@@ -5,7 +5,8 @@ import { useEffect, useState } from "react";
 import { doc, onSnapshot } from "firebase/firestore";
 import { firestore } from "./firebase";
 
-export const APP_VERSION = 1;
+// 2 … 日報を月ごと（reports/）に移した版（2026-12）。1 の版は db/main の rows を読むので、移しかえの後は requiredVersion=2 で止める
+export const APP_VERSION = 2;
 
 export function UpdateScreen() {
   // GitHub Pages はページを最大10分キャッシュするので、URLを変えて読み直す

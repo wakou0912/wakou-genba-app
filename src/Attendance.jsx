@@ -155,6 +155,9 @@ export function AttendanceWorkerTab({ userName, att, onMsg }) {
     await saveRecordAndSync({ ...r, deletedAt: new Date().toISOString(), updatedAt: new Date().toISOString() }); onMsg?.("ゴミ箱へ移動しました");
   });
   const ovIds = useOverlapIds(month, hist.records);
+  const geo = useAttendanceGeo(month, userName); // 自分の位置だけ
+  const placeOf = usePlaces(geo.loading ? [] : mineMonth.flatMap(r => [geo.spotOf(r, "in"), geo.spotOf(r, "out")]), month);
+  const [mapRec, setMapRec] = useState(null); // 地図を開いている記録
 
   return (
     <div style={{ padding: 16, maxWidth: 640, margin: "0 auto", fontFamily: "'Noto Sans JP',sans-serif", color: C.ink }}>
@@ -243,17 +246,18 @@ export function AttendanceWorkerTab({ userName, att, onMsg }) {
             <div key={k} style={{ flex: 1, minWidth: 70, background: "#0a1018", borderRadius: 8, padding: "6px 10px" }}><div style={{ color: C.sub, fontSize: 10 }}>{k}</div><div style={{ fontSize: 17, fontWeight: 800 }}>{v}</div></div>
           ))}
         </div>
+        <style>{PLACE_CSS}</style>
         <div style={{ overflowX: "auto" }}>
           <table style={{ width: "100%", borderCollapse: "collapse" }}>
             <thead><tr><th style={th}>日</th><th style={th}>出退勤</th><th style={{ ...th, ...num }}>実働</th><th style={th}>メモ</th><th style={th}></th></tr></thead>
             <tbody>
               {mineMonth.map(r => (
-                <tr key={r.id}>
+                <tr key={r.id} onClick={() => setMapRec(r)} title="押すと出勤・退勤の位置を地図で見られます" style={{ cursor: "pointer" }}>
                   <td style={td}>{dayLabel(r.date)}</td>
-                  <td style={td}>{r.inAt}〜{r.outAt || "勤務中"}{r.manual && <span style={{ color: C.warn, fontSize: 10 }}> 手入力</span>}{ovIds.has(r.id) && <OverlapBadge />}</td>
+                  <td style={td}>{r.inAt}〜{r.outAt || "勤務中"}{r.manual && <span style={{ color: C.warn, fontSize: 10 }}> 手入力</span>}{ovIds.has(r.id) && <OverlapBadge />}<PlaceLine r={r} geo={geo} placeOf={placeOf} /></td>
                   <td style={{ ...td, ...num }}>{r.outAt ? fmtHM(calc(r).work) : ""}</td>
                   <td style={{ ...td, color: C.sub }}>{r.note}</td>
-                  <td style={td}>
+                  <td style={{ ...td, cursor: "default" }} onClick={e => e.stopPropagation()}>
                     {canWorkerEdit(r.date) ? <>
                       <button onClick={() => setEditing(r)} style={{ ...btn, padding: "4px 8px", background: "transparent", color: C.sub, border: `1px solid ${C.line}` }}>✏️</button>{" "}
                       <button onClick={() => setDelAsk(r)} style={{ ...btn, padding: "4px 8px", background: "transparent", color: C.ng, border: `1px solid ${C.line}` }}>🗑</button>
@@ -267,13 +271,14 @@ export function AttendanceWorkerTab({ userName, att, onMsg }) {
         </div>
       </div>
 
+      {mapRec && <GeoModal r={mapRec} geo={geo} placeOf={placeOf} onClose={() => setMapRec(null)} />}
       {editing !== undefined && <EditModal rec={editing} workers={[userName]} isAdmin={false} defaultWorker={userName} onClose={() => setEditing(undefined)} onDone={done} onError={fail} />}
       {delAsk && <ConfirmDelete rec={delAsk} onCancel={() => setDelAsk(null)} onOk={() => { const r = delAsk; setDelAsk(null); delRec(r); }} />}
     </div>
   );
 }
 
-// ─── 打刻の位置（管理者だけ。作業員の画面では使わない）─────────────
+// ─── 打刻の位置（管理者は全員分、作業員は自分の分だけ）─────────────
 const NO_GEO = "位置なし";
 const placeText = p => p.loading ? "調べ中…" : p.pending ? "区・市 取得待ち" : p.city;
 // 明細の時刻の下に出す「出 川口市 ／ 退 港区」。スマホの幅では右端が切れないように、出勤と退勤を2行に分ける

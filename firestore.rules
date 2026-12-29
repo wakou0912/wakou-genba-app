@@ -8,7 +8,7 @@ rules_version = '2';
 //     出退勤 … 読むのはメンバー全員（今までと同じ）。書けるのは自分の記録で、日付が日本時間の「今日から7日前〜今日」のものだけ
 //     経費・端末 … 自分の名前の分だけ
 // ・db/main は設定だけ（日報 rows・月目標 workerTargets は置かない）。作業員が変えられるのは情報共有・応援者・OSD調査票の項目だけ
-// ・作業員に見せない項目は別の場所：請求金額 reportMoney/{日報id}（管理者だけ）、月目標 workerTargets/{名前}（作業員は自分の分だけ読める）、打刻の位置 attendanceGeo/{記録id}（読めるのは管理者だけ）
+// ・作業員に見せない項目は別の場所：請求金額 reportMoney/{日報id}（管理者だけ）、月目標 workerTargets/{名前}（作業員は自分の分だけ読める）、打刻の位置 attendanceGeo/{記録id}（読めるのは管理者と、その記録の本人だけ）
 // 反映前に今のルールを控えておくこと（元に戻すときは控えを貼り戻す）。手順は docs/tonight-plan.md
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -183,7 +183,7 @@ service cloud.firestore {
       allow delete: if isAdmin();
     }
 
-    // 打刻の位置 { worker, date, ym, in, out, inPlace, outPlace }。inPlace / outPlace は区・市 { pref, city }（書くのは管理者だけ）。id は出退勤の記録と同じ。読めるのは管理者だけ（本人も読めない）
+    // 打刻の位置 { worker, date, ym, in, out, inPlace, outPlace }。inPlace / outPlace は区・市 { pref, city }（書くのは管理者だけ）。id は出退勤の記録と同じ。読めるのは管理者と、その記録の本人だけ（一覧で読むときは worker == 自分 でしぼる）
     // 作業員が書けるのは、自分の今日〜7日前の記録の分だけ。一度入った位置は変えられない（退勤の位置を後から足すだけ）
     match /attendanceGeo/{id} {
       function isPoint(g) { return g == null || (g is map && g.keys().hasOnly(['lat', 'lng', 'acc']) && g.lat is number && g.lng is number); }
@@ -198,7 +198,7 @@ service cloud.firestore {
         let r = getAfter(/databases/$(database)/documents/attendance/$(d.ym)/records/$(id)).data;
         return d.worker == myName() && r.worker == d.worker && r.date == d.date;
       }
-      allow read: if isAdmin();
+      allow read: if isAdmin() || (isMember() && resource.data.worker == myName());
       allow create: if isMember() && shapeOk(request.resource.data)
         && (isAdmin() || (inWorkerWindow(request.resource.data.date) && myRecord(request.resource.data)
             && !request.resource.data.keys().hasAny(['inPlace', 'outPlace'])));

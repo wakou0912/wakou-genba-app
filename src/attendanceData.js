@@ -12,11 +12,11 @@
 //   ※現場（日報）とは紐付けない。1日1回の出勤・退勤を記録する。
 //     breakMin, manual, note, deletedAt:ISO|null, createdAt, updatedAt }
 //
-// ■ 打刻の位置（管理者だけが読める。記録の中には入れない＝ルールで拒否）
+// ■ 打刻の位置（読めるのは管理者と本人だけ。記録はメンバー全員が読めるので、記録の中には入れない＝ルールで拒否）
 //   attendanceGeo/{記録のid} … { worker, date, ym:'YYYY-MM', in:{lat,lng,acc}|null, out:{lat,lng,acc}|null,
 //                                 inPlace:{pref,city}, outPlace:{pref,city} }
 //   ・inPlace / outPlace は区・市。管理者が一覧を開いたときに変換して足す（geoPlace.js）。無ければ、まだ取得待ち
-//   ・本人が打刻と同じまとめ書き込みで書く（本人も読めない）。位置が取れなかったときは書かない
+//   ・本人が打刻と同じまとめ書き込みで書く。位置が取れなかったときは書かない
 //   ・移しかえ前の記録には inGeo / outGeo が残っている。黙って消さない（移しかえは docs/geo-split-plan.md）
 //
 // ■ 注意
@@ -88,22 +88,23 @@ async function savePunch(rec, side, geo) {
   }
 }
 
-// その月の位置（管理者の出退勤タブだけで使う。作業員はルールで読めない）
+// その月の位置。worker を渡すとその人の分だけ読む（作業員の画面。自分の分しか読めないルールなので、必ず名前でしぼる）
+// 渡さなければ全員分（管理者の出退勤タブ）。区・市を保存できるのは管理者の画面だけ
 // 戻り値: { loading, error, spotOf(記録, "in"|"out") → { id, side, geo:{lat,lng,acc}|null, saved:保存済みの区・市|null, canSave } }
-export function useAttendanceGeo(ym) {
+export function useAttendanceGeo(ym, worker = null) {
   const [st, setSt] = useState({ ym: null, map: {}, error: null });
   useEffect(() => onSnapshot(
-    query(collection(firestore, "attendanceGeo"), where("ym", "==", ym)),
+    query(collection(firestore, "attendanceGeo"), where("ym", "==", ym), ...(worker ? [where("worker", "==", worker)] : [])),
     snap => setSt({ ym, map: Object.fromEntries(snap.docs.map(d => [d.id, d.data()])), error: null }),
     err => setSt({ ym, map: {}, error: err.message || String(err) })
-  ), [ym]);
+  ), [ym, worker]);
   const ready = st.ym === ym;
   return {
     loading: !ready, error: ready ? st.error : null,
     spotOf: (r, side) => {
       const d = ready ? st.map[r.id] : null;
       // 位置が記録の中に残っているもの（移しかえ前）も出すが、区・市の保存は分けた後のものだけ
-      return { id: r.id, side, geo: d?.[side] || r[side + "Geo"] || null, saved: d?.[side + "Place"] || null, canSave: !!d?.[side] };
+      return { id: r.id, side, geo: d?.[side] || r[side + "Geo"] || null, saved: d?.[side + "Place"] || null, canSave: !worker && !!d?.[side] };
     },
   };
 }

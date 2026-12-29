@@ -130,6 +130,29 @@ function EditModal({ rec, workers, isAdmin, defaultWorker, onClose, onDone, onEr
 }
 
 // ─── 作業員の「出退勤」タブ ─────────────────────────
+// 「自分の履歴」の表：スマホの幅では、右端の ✏️🗑 が画面の外に出ないように詰める
+//   メモは列をやめて時刻の下に出す。「手入力」「時間かぶり」と 🔒 の文は折り返す
+const MY_CSS = `.att-my .memo-sp{display:none}
+@media (max-width:600px){
+.att-my th,.att-my td{padding-left:3px!important;padding-right:3px!important}
+.att-my .memo-col{display:none}
+.att-my .memo-sp{display:block;color:${C.sub};font-size:11px;margin-top:2px;white-space:normal;overflow-wrap:anywhere}
+.att-my .time{white-space:normal!important}
+.att-my .time>span{display:inline-block;white-space:nowrap}
+.att-my .time>div{white-space:nowrap}
+.att-my .time>.memo-sp{white-space:normal}
+.att-my .lock{max-width:84px!important}
+}
+@media (max-width:380px){
+.att-my th,.att-my td{padding-left:2px!important;padding-right:2px!important}
+.att-my td{font-size:12px!important}
+.att-my button{padding-left:4px!important;padding-right:4px!important}
+.att-my .lock{max-width:64px!important}
+}
+@media (max-width:340px){
+.att-my button{display:block;margin:3px 0}
+.att-my .lock{max-width:50px!important}
+}`;
 export function AttendanceWorkerTab({ userName, att, onMsg }) {
   const [clock, setClock] = useState(new Date());
   const [memo, setMemo] = useState("");
@@ -246,22 +269,22 @@ export function AttendanceWorkerTab({ userName, att, onMsg }) {
             <div key={k} style={{ flex: 1, minWidth: 70, background: "#0a1018", borderRadius: 8, padding: "6px 10px" }}><div style={{ color: C.sub, fontSize: 10 }}>{k}</div><div style={{ fontSize: 17, fontWeight: 800 }}>{v}</div></div>
           ))}
         </div>
-        <style>{PLACE_CSS}</style>
+        <style>{PLACE_CSS + MY_CSS}</style>
         <div style={{ overflowX: "auto" }}>
-          <table style={{ width: "100%", borderCollapse: "collapse" }}>
-            <thead><tr><th style={th}>日</th><th style={th}>出退勤</th><th style={{ ...th, ...num }}>実働</th><th style={th}>メモ</th><th style={th}></th></tr></thead>
+          <table className="att-my" style={{ width: "100%", borderCollapse: "collapse" }}>
+            <thead><tr><th style={th}>日</th><th style={th}>出退勤</th><th style={{ ...th, ...num }}>実働</th><th className="memo-col" style={th}>メモ</th><th style={th}></th></tr></thead>
             <tbody>
               {mineMonth.map(r => (
                 <tr key={r.id} onClick={() => setMapRec(r)} title="押すと出勤・退勤の位置を地図で見られます" style={{ cursor: "pointer" }}>
                   <td style={td}>{dayLabel(r.date)}</td>
-                  <td style={td}>{r.inAt}〜{r.outAt || "勤務中"}{r.manual && <span style={{ color: C.warn, fontSize: 10 }}> 手入力</span>}{ovIds.has(r.id) && <OverlapBadge />}<PlaceLine r={r} geo={geo} placeOf={placeOf} /></td>
+                  <td className="time" style={td}><span>{r.inAt}〜{r.outAt || "勤務中"}</span>{r.manual && <span style={{ color: C.warn, fontSize: 10 }}> 手入力</span>}{ovIds.has(r.id) && <OverlapBadge />}<PlaceLine r={r} geo={geo} placeOf={placeOf} />{r.note && <div className="memo-sp">{r.note}</div>}</td>
                   <td style={{ ...td, ...num }}>{r.outAt ? fmtHM(calc(r).work) : ""}</td>
-                  <td style={{ ...td, color: C.sub }}>{r.note}</td>
+                  <td className="memo-col" style={{ ...td, color: C.sub, whiteSpace: "normal", overflowWrap: "anywhere", minWidth: 80 }}>{r.note}</td>
                   <td style={{ ...td, cursor: "default" }} onClick={e => e.stopPropagation()}>
                     {canWorkerEdit(r.date) ? <>
                       <button onClick={() => setEditing(r)} style={{ ...btn, padding: "4px 8px", background: "transparent", color: C.sub, border: `1px solid ${C.line}` }}>✏️</button>{" "}
                       <button onClick={() => setDelAsk(r)} style={{ ...btn, padding: "4px 8px", background: "transparent", color: C.ng, border: `1px solid ${C.line}` }}>🗑</button>
-                    </> : <span style={{ color: C.sub, fontSize: 10, whiteSpace: "normal", display: "inline-block", maxWidth: 150, lineHeight: 1.4 }}>🔒 {WORKER_LOCK_MSG}</span>}
+                    </> : <span className="lock" style={{ color: C.sub, fontSize: 10, whiteSpace: "normal", display: "inline-block", maxWidth: 150, lineHeight: 1.4 }}>🔒 {WORKER_LOCK_MSG}</span>}
                   </td>
                 </tr>
               ))}

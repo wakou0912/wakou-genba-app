@@ -8,7 +8,7 @@ rules_version = '2';
 //     出退勤 … 読むのはメンバー全員（今までと同じ）。書けるのは自分の記録で、日付が日本時間の「今日から7日前〜今日」のものだけ
 //     経費・端末 … 自分の名前の分だけ
 // ・db/main は設定だけ（日報 rows・月目標 workerTargets は置かない）。作業員が変えられるのは情報共有・応援者・OSD調査票の項目だけ
-// ・作業員に見せない項目は別の場所：請求金額 reportMoney/{日報id}（管理者だけ）、月目標 workerTargets/{名前}（作業員は自分の分だけ読める）
+// ・作業員に見せない項目は別の場所：請求金額 reportMoney/{日報id}（管理者だけ）、月目標 workerTargets/{名前}（作業員は自分の分だけ読める）、打刻の位置 attendanceGeo/{記録id}（読めるのは管理者だけ）
 // 反映前に今のルールを控えておくこと（元に戻すときは控えを貼り戻す）。手順は docs/tonight-plan.md
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -170,14 +170,43 @@ service cloud.firestore {
     }
 
     // 出退勤の記録：読むのはメンバー全員。書くのは管理者か本人（日付が7日前〜今日の記録だけ）。削除はゴミ箱方式なので更新で行う
+    // 位置（inGeo / outGeo）は記録に入れない（attendanceGeo に分ける。管理者も）
     match /attendance/{ym}/records/{id} {
+      function noGeo() { return !request.resource.data.keys().hasAny(['inGeo', 'outGeo']); }
       allow read: if isMember();
-      allow create: if isAdmin()
-        || (isMember() && request.resource.data.worker == myName() && inWorkerWindow(request.resource.data.date));
-      allow update: if isAdmin()
+      allow create: if noGeo() && (isAdmin()
+        || (isMember() && request.resource.data.worker == myName() && inWorkerWindow(request.resource.data.date)));
+      allow update: if noGeo() && (isAdmin()
         || (isMember()
             && resource.data.worker == myName() && request.resource.data.worker == myName()
-            && inWorkerWindow(resource.data.date) && inWorkerWindow(request.resource.data.date));
+            && inWorkerWindow(resource.data.date) && inWorkerWindow(request.resource.data.date)));
+      allow delete: if isAdmin();
+    }
+
+    // 打刻の位置 { worker, date, ym, in, out, inPlace, outPlace }。inPlace / outPlace は区・市 { pref, city }（書くのは管理者だけ）。id は出退勤の記録と同じ。読めるのは管理者だけ（本人も読めない）
+    // 作業員が書けるのは、自分の今日〜7日前の記録の分だけ。一度入った位置は変えられない（退勤の位置を後から足すだけ）
+    match /attendanceGeo/{id} {
+      function isPoint(g) { return g == null || (g is map && g.keys().hasOnly(['lat', 'lng', 'acc']) && g.lat is number && g.lng is number); }
+      function isPlace(p) { return p == null || (p is map && p.keys().hasOnly(['pref', 'city']) && p.pref is string && p.city is string); }
+      function shapeOk(d) {
+        return d.keys().hasOnly(['worker', 'date', 'ym', 'in', 'out', 'inPlace', 'outPlace']) && d.date is string && d.ym == d.date[0:7]
+          && isPoint(d.get('in', null)) && isPoint(d.get('out', null))
+          && isPlace(d.get('inPlace', null)) && isPlace(d.get('outPlace', null));
+      }
+      // 同じ id の出退勤の記録が、本当に自分の同じ日の記録か（同じまとめ書き込みで作る記録も見る）
+      function myRecord(d) {
+        let r = getAfter(/databases/$(database)/documents/attendance/$(d.ym)/records/$(id)).data;
+        return d.worker == myName() && r.worker == d.worker && r.date == d.date;
+      }
+      allow read: if isAdmin();
+      allow create: if isMember() && shapeOk(request.resource.data)
+        && (isAdmin() || (inWorkerWindow(request.resource.data.date) && myRecord(request.resource.data)
+            && !request.resource.data.keys().hasAny(['inPlace', 'outPlace'])));
+      allow update: if isMember() && shapeOk(request.resource.data)
+        && (isAdmin()
+            || (inWorkerWindow(resource.data.date) && myRecord(request.resource.data)
+                && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['out'])
+                && resource.data.get('out', null) == null));
       allow delete: if isAdmin();
     }
 

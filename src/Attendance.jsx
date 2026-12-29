@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
 import { doc, getDoc } from "firebase/firestore";
 import { firestore } from "./firebase";
-import { isoDate, normDate, hm, pad, newId, WD, shiftYm, calc, fmtHM, fmtH, isLive, isInTrash, saveRecordAndSync, useAttendanceMonth,
+import { isoDate, normDate, hm, pad, newId, WD, shiftYm, calc, fmtHM, fmtH, isLive, isInTrash, saveRecordAndSync, useAttendanceMonth, useAttendanceGeo,
   checkOverlap, overlapMessage, overlapIds, recLabel, canWorkerEdit, workerEditFrom, WORKER_LOCK_MSG, devicesOf, pendingOf, allowOf, unbindDevice, approveDevice, rejectDevice, allowNextDevice, cancelAllow, ADMIN_DEV_DOC, myDeviceId, registerAdminDevice, unbindAdminDevice } from "./attendanceData";
+import { hasGeo, usePlaces } from "./geoPlace";
+import GeoMap from "./GeoMap";
 
 // ─── 見た目 ───────────────────────────────────────
 const C = { bg: "#0d1520", line: "#1a2634", sub: "#546e7a", ink: "#cfd8dc", pri: "#4fc3f7", ok: "#66bb6a", ng: "#ef5350", warn: "#ffb74d", night: "#b39ddb" };
@@ -87,7 +89,7 @@ function EditModal({ rec, workers, isAdmin, defaultWorker, onClose, onDone, onEr
     setBusy(true);
     try {
       const now = new Date().toISOString();
-      const base = rec || { id: newId(), inGeo: null, outGeo: null, deletedAt: null, createdAt: now };
+      const base = rec || { id: newId(), deletedAt: null, createdAt: now };
       const next = { ...base, worker: f.worker, date: f.date, inAt: f.inAt, outAt: f.outAt || null, breakMin: +f.breakMin || 0, note: f.note, content: f.content.trim(), reason: f.reason.trim(), manual: true, updatedAt: now };
       // 同じ人のほかの記録と1分でも重なったら保存しない（前の月・次の月も見る）
       const hit = await checkOverlap(next);
@@ -248,7 +250,7 @@ export function AttendanceWorkerTab({ userName, att, onMsg }) {
               {mineMonth.map(r => (
                 <tr key={r.id}>
                   <td style={td}>{dayLabel(r.date)}</td>
-                  <td style={td}>{r.inAt}〜{r.outAt || "勤務中"}{r.manual && <span style={{ color: C.warn, fontSize: 10 }}> 手入力</span>}{r.inGeo && " 📍"}{ovIds.has(r.id) && <OverlapBadge />}</td>
+                  <td style={td}>{r.inAt}〜{r.outAt || "勤務中"}{r.manual && <span style={{ color: C.warn, fontSize: 10 }}> 手入力</span>}{ovIds.has(r.id) && <OverlapBadge />}</td>
                   <td style={{ ...td, ...num }}>{r.outAt ? fmtHM(calc(r).work) : ""}</td>
                   <td style={{ ...td, color: C.sub }}>{r.note}</td>
                   <td style={td}>
@@ -271,6 +273,47 @@ export function AttendanceWorkerTab({ userName, att, onMsg }) {
   );
 }
 
+// ─── 打刻の位置（管理者だけ。作業員の画面では使わない）─────────────
+const NO_GEO = "位置なし";
+const placeText = p => p.loading ? "調べ中…" : p.pending ? "区・市 取得待ち" : p.city;
+// 明細の時刻の下に出す「出 川口市 ／ 退 港区」
+function PlaceLine({ r, geo, placeOf }) {
+  if (geo.loading || geo.error) return <div style={{ fontSize: 11, color: geo.error ? C.ng : C.sub, marginTop: 2 }}>📍 {geo.error ? "位置を読めません" : "読み込み中…"}</div>;
+  const one = side => {
+    const s = geo.spotOf(r, side);
+    if (!hasGeo(s.geo)) return <span>{NO_GEO}</span>;
+    const p = placeOf(s);
+    return <span style={{ color: p.pending ? C.warn : p.loading ? C.sub : C.pri }}>{placeText(p)}</span>;
+  };
+  return <div style={{ fontSize: 11, color: C.sub, marginTop: 2 }}>📍 出 {one("in")}{r.outAt && <> ／ 退 {one("out")}</>}</div>;
+}
+// 行を押したときの地図
+function GeoModal({ r, geo, placeOf, onClose }) {
+  const part = (title, time, side, color) => {
+    const s = geo.spotOf(r, side), g = s.geo;
+    const p = hasGeo(g) ? placeOf(s) : null;
+    return (
+      <div style={{ marginTop: 14 }}>
+        <div style={{ display: "flex", gap: 8, alignItems: "baseline", marginBottom: 6, flexWrap: "wrap" }}>
+          <span style={{ color, fontWeight: 800, fontSize: 14 }}>● {title} {time}</span>
+          {p && <span style={{ fontSize: 13 }}>{p.pref}{placeText(p)}</span>}
+          {p && g.acc > 0 && <span style={{ fontSize: 11, color: C.sub }}>誤差 約{g.acc}m</span>}
+        </div>
+        {p ? <GeoMap geo={g} color={color} label={title + "の位置の地図"} />
+          : <div style={{ padding: "18px 0", textAlign: "center", color: C.sub, fontSize: 13, border: `1px dashed ${C.line}`, borderRadius: 8 }}>{geo.error ? "位置を読めません" : geo.loading ? "読み込み中…" : NO_GEO}</div>}
+      </div>
+    );
+  };
+  return (
+    <Modal onClose={onClose}>
+      <div style={{ fontSize: 15, fontWeight: 800 }}>{dayLabel(r.date)} {r.worker}</div>
+      {part("出勤", r.inAt, "in", "#2e7d32")}
+      {r.outAt ? part("退勤", r.outAt, "out", "#d32f2f") : <div style={{ marginTop: 14, color: C.ok, fontSize: 13 }}>勤務中（退勤はまだ）</div>}
+      <button onClick={onClose} style={{ ...btn, width: "100%", minHeight: 44, marginTop: 14, background: "transparent", color: C.sub, border: `1px solid ${C.line}` }}>閉じる</button>
+    </Modal>
+  );
+}
+
 // ─── 管理者の「出退勤」タブ ─────────────────────────
 export function AttendanceAdminTab({ workers, onMsg }) {
   const [month, setMonth] = useState(isoDate().slice(0, 7));
@@ -288,6 +331,9 @@ export function AttendanceAdminTab({ workers, onMsg }) {
   const sorted = live.filter(r => who === "全員" || r.worker === who).sort((a, b) => a.date.localeCompare(b.date) || a.inAt.localeCompare(b.inAt));
   const shown = newestFirst ? [...sorted].reverse() : sorted;
   const ovIds = useOverlapIds(month, st.records);
+  const geo = useAttendanceGeo(month);
+  const placeOf = usePlaces(geo.loading ? [] : sorted.flatMap(r => [geo.spotOf(r, "in"), geo.spotOf(r, "out")]), month);
+  const [mapRec, setMapRec] = useState(null); // 地図を開いている記録
   const summary = workers.map(w => {
     const rs = live.filter(r => r.worker === w);
     const t = rs.reduce((a, r) => { const c = calc(r); a.work += c.work; a.ot += c.ot; a.night += c.night; return a; }, { work: 0, ot: 0, night: 0 });
@@ -359,14 +405,14 @@ export function AttendanceAdminTab({ workers, onMsg }) {
           <thead><tr><th style={th}>日</th><th style={th}>名前</th><th style={th}>出退勤</th><th style={{ ...th, ...num }}>実働</th><th style={{ ...th, ...num }}>残業</th><th style={{ ...th, ...num }}>深夜</th><th style={th}>メモ</th><th style={th}></th></tr></thead>
           <tbody>
             {shown.map(r => { const c = calc(r); return (
-              <tr key={r.id}>
+              <tr key={r.id} onClick={() => setMapRec(r)} title="押すと出勤・退勤の位置を地図で見られます" style={{ cursor: "pointer" }}>
                 <td style={td}>{dayLabel(r.date)}</td><td style={td}>{r.worker}</td>
-                <td style={td}>{r.inAt}〜{r.outAt || "勤務中"}{r.manual && <span style={{ color: C.warn, fontSize: 10 }}> 手入力</span>}{r.inGeo && " 📍"}{ovIds.has(r.id) && <OverlapBadge />}</td>
+                <td style={td}>{r.inAt}〜{r.outAt || "勤務中"}{r.manual && <span style={{ color: C.warn, fontSize: 10 }}> 手入力</span>}{ovIds.has(r.id) && <OverlapBadge />}<PlaceLine r={r} geo={geo} placeOf={placeOf} /></td>
                 <td style={{ ...td, ...num }}>{c.open ? "" : fmtHM(c.work)}</td>
                 <td style={{ ...td, ...num, color: C.warn }}>{c.ot ? fmtHM(c.ot) : ""}</td>
                 <td style={{ ...td, ...num, color: C.night }}>{c.night ? fmtHM(c.night) : ""}</td>
                 <td style={{ ...td, color: C.sub, whiteSpace: "normal", minWidth: 140 }}>{r.note}<ManualInfo r={r} /></td>
-                <td style={td}>
+                <td style={{ ...td, cursor: "default" }} onClick={e => e.stopPropagation()}>
                   <button onClick={() => setEditing(r)} style={{ ...btn, padding: "4px 8px", background: "transparent", color: C.sub, border: `1px solid ${C.line}` }}>✏️</button>{" "}
                   <button onClick={() => setDelAsk(r)} style={{ ...btn, padding: "4px 8px", background: "transparent", color: C.ng, border: `1px solid ${C.line}` }}>🗑</button>
                 </td>
@@ -389,6 +435,7 @@ export function AttendanceAdminTab({ workers, onMsg }) {
         </div>
       )}
 
+      {mapRec && <GeoModal r={mapRec} geo={geo} placeOf={placeOf} onClose={() => setMapRec(null)} />}
       {editing !== undefined && <EditModal rec={editing} workers={workers} isAdmin defaultWorker={workers[0]} onClose={() => setEditing(undefined)} onDone={done} onError={fail} />}
       {delAsk && <ConfirmDelete rec={delAsk} onCancel={() => setDelAsk(null)} onOk={() => { const r = delAsk; setDelAsk(null); del(r); }} />}
       {copy && (

@@ -94,3 +94,10 @@
 - 移しかえスクリプトは `scripts/migrate-reports/`、今夜の手順と戻し方は `docs/tonight-plan.md`。移しかえ後しばらくは db/main に古い rows / workerTargets が残る（アプリは読まない・書かない。ルールも「変えない」で止めるだけ）。数日後に `cleanup --later --yes` で消す。前の版に戻すときは `to-main --yes` で reports/ を db/main に書き戻す。
 - 練習用データ（エミュレーター）で動かすときは `npm run dev:emu`（`--mode emulator`。demo-wakou / demo-payroll のエミュレーターにだけつなぐ。ポート Firestore 8181・Auth 9099・Storage 9199。エミュレーターには Java 25 以上と firebase-tools が要る）。保存の形を変えたら `APP_VERSION`（UpdateGate.jsx）を上げて、`attendance/_app` の `requiredVersion` を同じ数にする。
 - ルールを変えたら、エミュレーターで試す（Java 25 以上と firebase-tools が要る。本番には反映しない）。
+
+## 打刻の位置（管理者だけ。2026-12 に用意。本番に出す手順は docs/geo-split-plan.md）
+
+- 位置は `attendanceGeo/{記録id}`（`worker, date, ym, in, out, inPlace, outPlace`）。出退勤の記録（`attendance/{月}/records`）はメンバー全員が読めるので、記録の中に位置を入れない（ルールでも拒否）。読めるのは管理者だけで、打刻した本人も読めない。
+- 書くのは `attendanceData.js` の `savePunch`（記録と同じまとめ書き込み）。読むのは `useAttendanceGeo`（管理者の出退勤タブだけで使う）。
+- 地図は国土地理院のタイル（`GeoMap.jsx`。出典の表示とリンクは利用条件なので消さない）。区・市は `geoPlace.js`＋`muniNames.json`。外に送るのは緯度・経度だけ。
+- 区・市は変換できたら `inPlace` / `outPlace` に保存し、次からは聞かない（記録のほうに入れると作業員に読めるので入れない）。変換サービスが止まっていたら「区・市 取得待ち」と出し、管理者が一覧を開いたとき・月を変えたときにもう一度ためして保存する。

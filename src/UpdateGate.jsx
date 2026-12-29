@@ -6,7 +6,8 @@ import { doc, onSnapshot } from "firebase/firestore";
 import { firestore } from "./firebase";
 
 // 2 … 日報を月ごと（reports/）に移した版（2026-12）。1 の版は db/main の rows を読むので、移しかえの後は requiredVersion=2 で止める
-export const APP_VERSION = 2;
+// 3 … 打刻の位置を記録から attendanceGeo/ に分けた版。2 の版は位置を記録の中に書くので、移しかえのときに requiredVersion=3 で止める
+export const APP_VERSION = 3;
 
 export function UpdateScreen() {
   // GitHub Pages はページを最大10分キャッシュするので、URLを変えて読み直す

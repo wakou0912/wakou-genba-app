@@ -10,13 +10,20 @@
 //   { id, worker, date:'YYYY-MM-DD', inAt:'HH:MM', outAt:'HH:MM'|null,
 //   ※手入力（追加・修正）のときは content（内容：何の作業・どこの現場か）と reason（理由：なぜ手入力したか）が必須。
 //   ※現場（日報）とは紐付けない。1日1回の出勤・退勤を記録する。
-//     breakMin, inGeo:{lat,lng,acc}|null, outGeo, manual, note, deletedAt:ISO|null, createdAt, updatedAt }
+//     breakMin, manual, note, deletedAt:ISO|null, createdAt, updatedAt }
+//
+// ■ 打刻の位置（管理者だけが読める。記録の中には入れない＝ルールで拒否）
+//   attendanceGeo/{記録のid} … { worker, date, ym:'YYYY-MM', in:{lat,lng,acc}|null, out:{lat,lng,acc}|null,
+//                                 inPlace:{pref,city}, outPlace:{pref,city} }
+//   ・inPlace / outPlace は区・市。管理者が一覧を開いたときに変換して足す（geoPlace.js）。無ければ、まだ取得待ち
+//   ・本人が打刻と同じまとめ書き込みで書く（本人も読めない）。位置が取れなかったときは書かない
+//   ・移しかえ前の記録には inGeo / outGeo が残っている。黙って消さない（移しかえは docs/geo-split-plan.md）
 //
 // ■ 注意
 //   Firestore への書き込みは、打刻・修正・端末登録などユーザーの明示操作のときだけ。
 //   「無ければ作る」系の自動書き込みはしない（CLAUDE.md のデータ消失事故の教訓）。
 import { useEffect, useMemo, useState } from "react";
-import { collection, doc, getDoc, getDocs, onSnapshot, query, where, setDoc, runTransaction } from "firebase/firestore";
+import { collection, doc, getDoc, getDocs, onSnapshot, query, where, setDoc, runTransaction, updateDoc, writeBatch } from "firebase/firestore";
 import { firestore } from "./firebase";
 import { setGateStatus } from "./gateData";
 
@@ -67,6 +74,41 @@ export const isInTrash = r => r.deletedAt && Date.now() - new Date(r.deletedAt).
 // ─── Firestore ───────────────────────────────────
 const recDoc = (date, id) => doc(firestore, "attendance", date.slice(0, 7), "records", id);
 export const saveRecord = rec => setDoc(recDoc(rec.date, rec.id), rec);
+// 打刻の保存：記録と位置を同時に書く。side: "in" | "out"
+async function savePunch(rec, side, geo) {
+  if (!geo) return saveRecord(rec);
+  const b = writeBatch(firestore);
+  b.set(recDoc(rec.date, rec.id), rec);
+  b.set(doc(firestore, "attendanceGeo", rec.id), { worker: rec.worker, date: rec.date, ym: rec.date.slice(0, 7), [side]: geo }, { merge: true });
+  try { await b.commit(); } catch (e) {
+    if (e?.code !== "permission-denied") throw e;
+    // 位置だけが断られたときに、打刻まで止めない（記録も断られるなら、ここでエラーになる）
+    console.error("位置を保存できませんでした", e);
+    await saveRecord(rec);
+  }
+}
+
+// その月の位置（管理者の出退勤タブだけで使う。作業員はルールで読めない）
+// 戻り値: { loading, error, spotOf(記録, "in"|"out") → { id, side, geo:{lat,lng,acc}|null, saved:保存済みの区・市|null, canSave } }
+export function useAttendanceGeo(ym) {
+  const [st, setSt] = useState({ ym: null, map: {}, error: null });
+  useEffect(() => onSnapshot(
+    query(collection(firestore, "attendanceGeo"), where("ym", "==", ym)),
+    snap => setSt({ ym, map: Object.fromEntries(snap.docs.map(d => [d.id, d.data()])), error: null }),
+    err => setSt({ ym, map: {}, error: err.message || String(err) })
+  ), [ym]);
+  const ready = st.ym === ym;
+  return {
+    loading: !ready, error: ready ? st.error : null,
+    spotOf: (r, side) => {
+      const d = ready ? st.map[r.id] : null;
+      // 位置が記録の中に残っているもの（移しかえ前）も出すが、区・市の保存は分けた後のものだけ
+      return { id: r.id, side, geo: d?.[side] || r[side + "Geo"] || null, saved: d?.[side + "Place"] || null, canSave: !!d?.[side] };
+    },
+  };
+}
+// 区・市を足す（管理者だけ）。updateDoc なので、位置のドキュメントが無ければ作らずに失敗する
+export const savePlace = (id, side, place) => updateDoc(doc(firestore, "attendanceGeo", id), { [side + "Place"]: place });
 
 // 名前を選ぶ画面の「出勤中」を、その人の打刻記録に合わせ直す（今月・先月に退勤していない記録があれば出勤中）
 // 日付を見ずに working だけで表示するようにしたので、管理者が修正・削除したときも合わせておかないと「出勤中」が残り続ける
@@ -328,20 +370,20 @@ export function useMyAttendance(userName) {
       if (open) throw new Error(`すでに勤務中です（${recLabel(open)}）`);
       const rec = {
         id: newId(), worker: userName, date: isoDate(now), inAt: hm(now), outAt: null,
-        breakMin: 0, inGeo: geo, outGeo: null, manual: false, note: (memo || "").trim(),
+        breakMin: 0, manual: false, note: (memo || "").trim(),
         deletedAt: null, createdAt: now.toISOString(), updatedAt: now.toISOString(),
       };
       // 手入力の記録（例: 今日 8:00〜17:00）の途中で出勤を押したときも止める。今月と先月の記録で確かめる
       const hit = findOverlap(rec, records);
       if (hit) throw new Error(overlapMessage(hit));
-      await saveRecord(rec);
+      await savePunch(rec, "in", geo);
       setGateStatus(userName, true, rec.date); // 名前を選ぶ画面の「出勤中」表示
       return rec;
     }
     if (!open) throw new Error("勤務中の打刻がありません");
-    const next = { ...open, outAt: hm(now), outGeo: geo, updatedAt: now.toISOString() };
+    const next = { ...open, outAt: hm(now), updatedAt: now.toISOString() };
     next.breakMin = calc(next).span > AUTO_BREAK.overMin ? AUTO_BREAK.breakMin : 0;
-    await saveRecord(next);
+    await savePunch(next, "out", geo);
     setGateStatus(userName, false);
     return next;
   };

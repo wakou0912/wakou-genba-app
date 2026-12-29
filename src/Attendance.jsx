@@ -276,7 +276,8 @@ export function AttendanceWorkerTab({ userName, att, onMsg }) {
 // ─── 打刻の位置（管理者だけ。作業員の画面では使わない）─────────────
 const NO_GEO = "位置なし";
 const placeText = p => p.loading ? "調べ中…" : p.pending ? "区・市 取得待ち" : p.city;
-// 明細の時刻の下に出す「出 川口市 ／ 退 港区」
+// 明細の時刻の下に出す「出 川口市 ／ 退 港区」。スマホの幅では右端が切れないように、出勤と退勤を2行に分ける
+const PLACE_CSS = "@media (max-width:600px){.att-place-out{display:block;padding-left:17px}.att-place-sep{display:none}}";
 function PlaceLine({ r, geo, placeOf }) {
   if (geo.loading || geo.error) return <div style={{ fontSize: 11, color: geo.error ? C.ng : C.sub, marginTop: 2 }}>📍 {geo.error ? "位置を読めません" : "読み込み中…"}</div>;
   const one = side => {
@@ -285,7 +286,7 @@ function PlaceLine({ r, geo, placeOf }) {
     const p = placeOf(s);
     return <span style={{ color: p.pending ? C.warn : p.loading ? C.sub : C.pri }}>{placeText(p)}</span>;
   };
-  return <div style={{ fontSize: 11, color: C.sub, marginTop: 2 }}>📍 出 {one("in")}{r.outAt && <> ／ 退 {one("out")}</>}</div>;
+  return <div style={{ fontSize: 11, color: C.sub, marginTop: 2 }}>📍 出 {one("in")}{r.outAt && <span className="att-place-out"><span className="att-place-sep"> ／ </span>退 {one("out")}</span>}</div>;
 }
 // 行を押したときの地図
 function GeoModal({ r, geo, placeOf, onClose }) {
@@ -397,6 +398,7 @@ export function AttendanceAdminTab({ workers, onMsg }) {
 
       <div style={{ ...card, overflowX: "auto" }}>
         <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8 }}>
+          <style>{PLACE_CSS}</style>
           <div style={{ fontWeight: 800, flex: 1 }}>明細</div>
           <button onClick={() => setNewestFirst(v => !v)} style={{ ...btn, padding: "6px 10px", background: "transparent", color: C.pri, border: `1px solid ${C.line}` }}>{newestFirst ? "新しい順 ⇅" : "古い順 ⇅"}</button>
           <select value={who} onChange={e => setWho(e.target.value)} style={inp}><option>全員</option>{workers.map(w => <option key={w}>{w}</option>)}</select>

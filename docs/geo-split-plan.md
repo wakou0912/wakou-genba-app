@@ -16,14 +16,14 @@
 | # | どこで | やること | うまくいったかの見方 |
 |---|---|---|---|
 | 1 | りょう | 作業員に「◯時〜◯時はアプリを使わないで」と連絡する | — |
-| 2 | FB | Firestore のルールを全部コピーして、`docs/` の外（ダウンロードフォルダなど）に **控え** として保存する。CC で今の `git show HEAD:firestore.rules`（位置を分ける前のもの）と同じか比べる | 同じ。違っていたら、ここで止めて相談する |
+| 2 | FB | Firestore のルールを全部コピーして、`docs/` の外（ダウンロードフォルダなど）に **控え** として保存する。CC で今の `git show main:firestore.rules`（位置を分ける前のもの。`attendance-geo` のほうは新しいルールなので比べない）と同じか比べる | 同じ。違っていたら、ここで止めて相談する |
 | 3 | FB・CC | サービスアカウントの鍵を作る（リポジトリの外に置く）。`cd scripts/migrate-reports` → `export GOOGLE_APPLICATION_CREDENTIALS=<鍵のパス>` → `node migrate.mjs gate`（番号を見るだけ。**出た番号を控える**。2 のはず）→ `node geo.mjs plan` | 「本番 Firestore（wakou-genba）」「問題なし」と出る |
 | 4 | CC | `node migrate.mjs gate 3 --yes`（古いアプリを止める） | アプリに「アプリが古くなっています」と出る |
 | 5 | CC | **バックアップ**：`node geo.mjs backup`。出たファイル名を控える（以下 `<控え>`）。ファイルを、このPC以外（USB など）にもコピーする | 「保存しました（読み直して同じことを確認）」。件数が 3 の plan と合う |
 | 6 | CC | `node geo.mjs apply --backup <控え> --yes` | 「完了」。途中で止まったら、同じコマンドをもう一度動かせば続きから進む |
 | 7 | CC | `node geo.mjs verify --backup <控え>` | 5つとも OK、「全部一致しました」。NG なら先に進まず「戻し方」へ |
 | 8 | FB | Firestore → ルールに `firestore.rules` の中身を貼って公開。**アプリより先に入れる**（後だと、その間の打刻の位置が保存されない） | 公開できる |
-| 9 | CC | りょうさんの OK をもらって main に push する。GitHub Actions のデプロイを待つ（2〜3分） | Actions が成功 |
+| 9 | CC | りょうさんの OK をもらって、`attendance-geo` を main に入れてから push する（`git switch main` → `git merge --ff-only attendance-geo` → `git push origin main`）。GitHub Actions のデプロイを待つ（2〜3分） | Actions が成功 |
 | 10 | アプリ | 管理者で「⏱ 出退勤」を開き、区・市が出るか、行を押して地図が出るか見る（初めて開いた月は変換して保存するので少し待つ。「区・市 取得待ち」は変換サービスが止まっているだけなので、後で開き直せばよい）。作業員で入り、出勤と退勤ができるか見る（試した記録は管理者で消す）。管理者で、その記録に位置が付いたか見る | 全部できる |
 | 11 | りょう | 「アプリを開き直してね（更新ボタンが出たら押す）」と連絡する | — |
 | 12 | FB | 3 の鍵を消す（Google Cloud コンソールの鍵と、ファイルの両方） | — |
